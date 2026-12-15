@@ -39,6 +39,20 @@ Each command is a **trusted operator-defined argv array**, run without a shell. 
 - Model discovery opens temporary ACP sessions in the current directory, **without sending a prompt**. This can start tools or MCPs configured by the agent. To avoid launching an agent for discovery, add `models: ["my-model"]` alongside `command`, or `models: []` for default only. This sets the advertised list, not an access policy.
 - Explicit selections must be advertised by the session's model `configOptions` and confirmed if changed. Unknown models fail before the task runs. If the agent exposes no model selector, use `/default`.
 
+#### Optional auto-approval
+
+Set `yolo: true` **per alias** in `acp-bridge.yaml` and restart the delegating process. Use a YAML boolean, not a quoted string. The default is `false`.
+
+```yaml
+pup:
+  command: [uvx, code-puppy, acp]
+  yolo: true
+```
+
+During a delegated turn (including `continue`), the bridge answers each [ACP v1 permission request](https://agentclientprotocol.com/protocol/v1/tool-calls) with the unique `allow_once` option and records it in the trace. It cancels ambiguous requests, mode switches and requests with no one-time grant. It never selects `allow_always`, adds CLI flags or disables the agent's sandbox.
+
+**Use only for trusted agents and workspaces.** Every route under this alias can now approve writes, commands and other tool actions without review. The agent can still block operations or run them without asking the bridge.
+
 ### 2. Expose selected routes to Advanced Delegation
 
 Merge into `config.yaml`, preserving other routes. **Do not change the main Hermes model.** A provider's model list and the named choices exposed to the parent by Advanced Delegation are separate. Listing an agent does not authorize the parent to choose it.
@@ -68,10 +82,14 @@ For example, change `codex/default` to `codex/gpt-6-astra` if advertised. You ca
 - **List and trace:** use `delegate_task` as usual. Live ACP children report `protocol: acp/1` and `accepting_steer: false`. Hermes' live transcript receives agent text, tool categories/status and context usage when emitted, not raw tool arguments. Turn token counts are returned when available. Treat transcripts and results as sensitive, untrusted content.
 - **Continue:** after a completed turn, reuse the same child ID, route, workspace and live ACP session. Idle sessions expire after five minutes. A restart, error, stop or expired session requires a new delegation. No transcript replay or silent respawn. Startup timeout: 60 seconds; turn timeout: 30 minutes.
 - **Stop:** asks the active session to cancel via `session/cancel` and closes the process on interruption. It cannot roll back actions already taken. **Steer** returns `unsupported` for a live ACP child; never injects a concurrent prompt, queues a hidden follow-up or restarts a job. Use `continue` after completion.
-- **Permissions:** the agent applies its own ACP policy. If it asks the client to authorize an action, this unattended bridge returns `cancelled` and notes it in the trace. It never auto-approves. Operations requiring client consent may be unavailable even when the interactive CLI can perform them.
+- **Permissions:** the agent applies its own ACP policy. By default the bridge returns `cancelled` to client permission requests. This does not prevent actions the agent already permits. See [optional auto-approval](#optional-auto-approval).
 - **Not a sandbox:** local agents run as the same OS user, with their own access to disk and network. Hermes tool restrictions do not restrict them. Only delegate to trusted agents, in trusted workspaces. Use a separate OS sandbox where needed. No vendor extensions or CLI fallbacks.
 
-## Live smoke check
+## Checks
+
+Run `python test_permissions.py` with the Hermes Python interpreter for the offline permission check.
+
+### Live smoke check
 
 Run with the Hermes Python interpreter, a local Advanced Delegation directory and your alias file. This uses real agent logins and may consume quota. It copies plugins to a temporary Hermes home and uses a disposable task directory. It does **not** isolate the agents' own home directories.
 

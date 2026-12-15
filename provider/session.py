@@ -26,6 +26,7 @@ class Session(acp.Client):
         self.stack = AsyncExitStack()
         self.sid = self.progress = self.running = self.timer = None
         self.text = []
+        self.auto_approve = False
         self.denied = False
 
     async def request(self, call):
@@ -112,7 +113,16 @@ class Session(acp.Client):
             self.emit("subagent.text", preview=f" [ACP context {update.used}/{update.size}] ")
 
     async def request_permission(self, options, session_id, tool_call, **kw):
-        # Unattended delegation is never consent. The agent can still use pre-authorized tools.
+        # Only an unambiguous one-shot grant. Never remember consent or change modes.
+        if not self.sid or session_id != self.sid:
+            return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
+        if self.auto_approve and tool_call.kind != "switch_mode":
+            once = [o.option_id for o in options if o.kind == "allow_once"]
+            if len(once) == 1 and once[0].strip() and sum(o.option_id == once[0] for o in options) == 1:
+                self.emit("subagent.text", preview=" [ACP yolo: allow_once] ")
+                return schema.RequestPermissionResponse(
+                    outcome=schema.AllowedOutcome(outcome="selected", option_id=once[0])
+                )
         self.denied = True
         self.emit("subagent.text", preview=" [ACP permission required; not granted] ")
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
@@ -122,7 +132,10 @@ class Session(acp.Client):
             raise ValueError("Missing ACP session")
         self.text.clear()
         self.denied = False
-        result = await self.request(self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(text)]))
+        try:
+            result = await self.request(self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(text)]))
+        finally:
+            self.auto_approve = False
         answer = "".join(self.text).strip()
         if result.stop_reason != "end_turn" or not answer:
             raise ValueError(f"ACP stopped: {result.stop_reason} ({len(answer)} text characters)")
@@ -131,6 +144,7 @@ class Session(acp.Client):
         return answer, result.usage
 
     async def cancel(self):
+        self.auto_approve = False
         running = self.running
         if self.sid and running:
             with suppress(Exception):
@@ -140,6 +154,7 @@ class Session(acp.Client):
             running.cancel()
 
     async def close(self):
+        self.auto_approve = False
         if self.timer:
             self.timer.cancel()
         try:

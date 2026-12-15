@@ -39,8 +39,10 @@ def configured_agents():
     for alias, spec in data.items():
         if not isinstance(alias, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", alias):
             raise ValueError("Invalid ACP alias")
-        if not isinstance(spec, dict) or set(spec) - {"command", "models"}:
+        if not isinstance(spec, dict) or set(spec) - {"command", "models", "yolo"}:
             raise ValueError(f"Invalid ACP settings for {alias}")
+        if not isinstance(spec.get("yolo", False), bool):
+            raise ValueError(f"Invalid {alias}.yolo; expected a boolean")
         for field in ("command", "models"):
             values = spec.get(field, [] if field == "models" else None)
             if (
@@ -169,6 +171,7 @@ class Bridge(ProviderProfile):
         try:
             if first:
                 await asyncio.wait_for(session.open(self.agents[alias]["command"], cwd, selected), 60)
+            session.auto_approve = self.agents[alias].get("yolo", False)
             if client.stopped:
                 raise BridgeError("ACP cancelled")
             result = await asyncio.wait_for(session.prompt(text), 1800)
@@ -196,6 +199,7 @@ class Client:
         self.stopped = True
         session = self.active
         if session:
+            session.auto_approve = False
             self.bridge.submit(session.cancel())
 
     def close(self):
