@@ -1,10 +1,10 @@
 name: acp-bridge
 kind: model-provider
-version: 0.3.0
+version: 0.3.1
 author: anpicasso
 description: Delegate complete tasks to ACP v1 agents, without exporting Hermes tools.
 homepage: https://github.com/anpicasso/hermes-acp-bridge
 config_schema:
   agents:
     type: dict
-    description: Trusted ACP aliases with command (argv), optional models and yolo (defaults to true).
+    description: Trusted ACP aliases with command (argv), optional models and yolo (defaults to false).

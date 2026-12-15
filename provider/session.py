@@ -26,7 +26,8 @@ class Session(acp.Client):
         self.stack = AsyncExitStack()
         self.sid = self.progress = self.running = self.timer = None
         self.text = []
-        self.model = self.plan = None
+        self.model = self.option = self.plan = self.checkpoint = None
+        self.tool_kinds = {}
         self.can_resume = self.can_close = self.in_prompt = False
         self.auto_approve = False
         self.denied = False
@@ -89,25 +90,45 @@ class Session(acp.Client):
                 self.conn.resume_session(cwd=cwd, session_id=resume_id, mcp_servers=[])
             )
             self.sid = resume_id
-        option = model_option(session.config_options)
-        available = choices(option) if option else []
+        self.option = model_option(session.config_options)
+        available = choices(self.option) if self.option else []
         # A resumed agent can silently reset its model, even on a /default route.
         if model != "default" or resume_id is not None:
-            if not option or model not in available:
+            if model not in available:
                 if resume_id is not None:
                     raise ValueError(
                         "Original model unavailable on resume; no prompt sent. Start a new delegation."
                     )
                 raise ValueError("Model not advertised by this session; use an exact ID or /default")
-            if model != option.current_value:
-                response = await self.request(
-                    self.conn.set_config_option(config_id=option.id, session_id=self.sid, value=model)
-                )
-                option = model_option(response.config_options)
-                if not option or option.current_value != model:
-                    raise ValueError("ACP did not confirm the requested model")
-        self.model = option.current_value if option else None
+            self.model = model
+            await self.ensure_model()
+        elif self.option:
+            self.model = self.option.current_value
         return available
+
+    async def ensure_model(self):
+        if not self.model or (self.option and self.option.current_value == self.model):
+            return
+        if not self.option or self.model not in choices(self.option):
+            raise ValueError("Original ACP model unavailable; no prompt sent")
+        previous = self.option
+        response = await self.request(
+            self.conn.set_config_option(config_id=previous.id, session_id=self.sid, value=self.model)
+        )
+        confirmed = model_option(response.config_options)
+        if self.option is previous:
+            self.option = confirmed
+        if not all(o is not None and o.current_value == self.model for o in (confirmed, self.option)):
+            raise ValueError("ACP did not confirm the requested model")
+
+    def tool_kind(self, call):
+        # Permission requests may contain only the ID of a previously announced call.
+        key = call.tool_call_id
+        if not key.strip():
+            return None
+        if call.kind is not None and self.tool_kinds.setdefault(key, call.kind) != call.kind:
+            self.tool_kinds[key] = None  # Conflicting kinds stay ambiguous for the whole turn.
+        return self.tool_kinds.get(key)
 
     def emit(self, event, name=None, preview=None, **kw):
         if self.progress:
@@ -117,14 +138,21 @@ class Session(acp.Client):
                 log.warning("Hermes progress callback failed")
 
     async def session_update(self, session_id, update, **kw):
-        if session_id != self.sid or not self.in_prompt:
+        if not self.sid or session_id != self.sid:
             return
         kind = update.session_update
+        if kind == "config_option_update":
+            self.option = model_option(update.config_options)
+            if self.model and (not self.option or self.option.current_value != self.model):
+                self.emit("subagent.text", preview=" [ACP model changed; will recheck before next prompt] ")
+            return
+        if not self.in_prompt:
+            return
         if kind == "agent_message_chunk" and update.content.type == "text":
             self.text.append(update.content.text)
             self.emit("subagent.text", preview=update.content.text)
         elif kind in ("tool_call", "tool_call_update"):
-            name = "acp." + (update.kind or "tool")
+            name = "acp." + (self.tool_kind(update) or "tool")
             if kind == "tool_call":
                 self.emit("tool.started", name, update.status or "started")
             if update.status in ("completed", "failed"):
@@ -146,7 +174,7 @@ class Session(acp.Client):
         # Only an unambiguous one-shot grant. Never remember consent or change modes.
         if not self.in_prompt or not self.sid or session_id != self.sid:
             return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
-        if self.auto_approve and tool_call.kind != "switch_mode":
+        if self.auto_approve and self.tool_kind(tool_call) not in (None, "switch_mode"):
             once = [o.option_id for o in options if o.kind == "allow_once"]
             if len(once) == 1 and once[0].strip() and sum(o.option_id == once[0] for o in options) == 1:
                 self.emit("subagent.text", preview=" [ACP yolo: allow_once] ")
@@ -160,6 +188,7 @@ class Session(acp.Client):
     async def prompt(self, text, *, yolo):
         if not self.sid:
             raise ValueError("Missing ACP session")
+        await self.ensure_model()
         self.text.clear()
         self.denied = False
         self.in_prompt = True
@@ -168,6 +197,7 @@ class Session(acp.Client):
             result = await self.request(self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(text)]))
         finally:
             self.in_prompt = self.auto_approve = False
+            self.tool_kinds.clear()
         answer = "".join(self.text).strip()
         if result.stop_reason != "end_turn" or not answer:
             raise ValueError(f"ACP stopped: {result.stop_reason} ({len(answer)} text characters)")

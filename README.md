@@ -26,7 +26,7 @@ hermes plugins install anpicasso/hermes-acp-bridge/controls --enable
 
 Merge these examples into the existing `plugins` block of the delegating profile's `$HERMES_HOME/config.yaml` (normally `~/.hermes/config.yaml`). Keep only trusted agents. These are examples, not built-in aliases.
 
-> **Upgrading to 0.3.0:** Update both components. Move the alias map from `acp-bridge.yaml` under `plugins.entries.acp-bridge.settings.agents`. The old file is no longer read. **Omitting `yolo` now means `true`**, so eligible ACP tool requests can run without asking you. Set `yolo: false` on each alias that should keep the previous behavior. [How approvals work](#who-approves-a-tool-call).
+> **Upgrading to 0.3.1:** Update both components and restart all delegating processes. Omitting `yolo` now means **`false`**, unlike 0.3.0. Explicit values are unchanged. Set `yolo: true` only on trusted aliases that need [unattended approvals](#who-approves-a-tool-call). From 0.2.x, move the alias map from `acp-bridge.yaml` to `plugins.entries.acp-bridge.settings.agents`. The old file is ignored.
 
 ```yaml
 plugins:
@@ -44,7 +44,7 @@ plugins:
             command: [npx, -y, "@agentclientprotocol/claude-agent-acp@0.117.1"]
           pup:
             command: [uvx, code-puppy, acp]
-            yolo: false  # Example: decline requests for this alias only.
+            yolo: false  # Optional: this is the default for every alias.
 ```
 
 Each command is a **trusted operator-defined argv array**, run without a shell. Check the executable is on the gateway's `PATH` or use an absolute path. Sign in through each agent first. Use a trusted launcher if the agent needs a different environment. Do not put secrets in argv or in delegation prompts. Pin and review packages before running them.
@@ -142,9 +142,11 @@ If a task omits `option`, `model_map` uses `delegation.backends.model_map.defaul
 
 The bridge asks for [`session/close`](https://agentclientprotocol.com/protocol/v1/session-setup) when advertised, including after discovery, idle expiry, interruption and normal shutdown. It releases the process even if close fails. A successful turn alone does not close the session.
 
-For a completed task, `acp-bridge-controls` saves the ACP session ID and selected model in profile-scoped `ctx.state` when the agent supports `session/resume` and reports a model. The key hashes the Hermes child, parent, route, workspace and launcher. This record contains no prompt, tool output or transcript. Hermes and the agent can still keep their own history.
+After a successful turn, `acp-bridge-controls` saves the ACP session ID, original model and a revision in profile-scoped `ctx.state` if the agent advertises `session/resume` and reports a model. The key binds the child and task to the parent conversation (including compression), route, workspace and launcher. No prompt, tool output or transcript is stored here. Hermes and the agent can still keep their own history.
 
-`continue` must target the original child, and Hermes must still authorize and reconstruct it. If the old process is gone, the bridge resumes the same ACP ID with `mcpServers: []`, reselects the original model if necessary and confirms it before sending **only the new message**. This also pins the model initially reported for `/default`. If the original ID is unavailable, the bridge stops before sending the follow-up. It never guesses an equivalent ID, creates a replacement session or replays the task.
+Only one process can claim a saved revision. If another process advanced the session, the bridge discards the stale copy and resumes the latest one. An unreadable or invalidated record blocks continuation. A session that could never be saved can still continue in its original live process.
+
+`continue` must target the original child, and Hermes must still authorize and reconstruct it. If the old process is gone, the bridge resumes the same ACP ID with `mcpServers: []`, reselects the original model if necessary and confirms it before sending **only the new message**. The bridge also tracks `config_option_update` on live sessions and restores the original model before the next prompt if it changed. This includes the initial model reported for `/default`. If the original ID is unavailable, the bridge stops before sending the follow-up. It never guesses an equivalent ID, creates a replacement session or replays the task.
 
 In live tests, Antigravity, OpenCode, Codex and Claude resumed with explicitly selected models. Claude's `/default` reported `fable[1m]` at launch but offered only `fable` for that selection on resume. Use a stable explicit ID such as `claude/haiku` if available. Code Puppy did not advertise resume: continue while the process is live. After a stopped or failed prompt, inspect any side effects before starting another delegation.
 
@@ -154,10 +156,10 @@ The external agent can allow or block a tool on its own. Only a [permission requ
 
 Set `yolo` alongside `command` per alias. Use a YAML boolean, not a string. The policy applies to all routes using that alias, including reviews and continuations.
 
-- **`true` (default):** during an active prompt, automatically select a single unambiguous `allow_once` for that session. This can approve **multiple writes or commands without human review**, one request at a time. The bridge logs the decision. It never selects `allow_always`, changes modes, adds CLI flags or disables a sandbox.
-- **`false`:** return `cancelled`, not an interactive approval prompt. This does **not** make the agent read-only: it may act without asking the bridge. If a request was denied and the agent returns an answer, the bridge flags the denial. Check the actual result.
+- **`false` (default):** the bridge answers `cancelled` to the permission request. It does not cancel the delegation or ask you in chat. The agent may continue or stop. In a Code Puppy write test, it stopped without writing; the same task with `yolo: true` received `allow_once` and wrote the file. If an agent returns an answer after a denial, the bridge flags it. This is **not** a read-only sandbox: the agent may act without asking.
+- **`true` (opt-in):** during an active prompt, select a single unambiguous `allow_once` for that session. This can approve **multiple writes or commands without human review**, one request at a time. The bridge logs the decision. It never selects `allow_always`, changes modes, adds CLI flags or disables a sandbox.
 
-The bridge also declines requests during discovery, setup, resume and shutdown, requests for other sessions, mode switches and ambiguous or missing one-time grants.
+Even with `yolo: true`, the bridge declines requests during discovery, setup, resume and shutdown, requests for other sessions, mode switches and ambiguous or missing one-time grants. A request can omit its tool kind if an earlier update identified the same `toolCallId` in this turn. Missing or conflicting kinds are not approved.
 
 ### Why approval policy is temporarily per alias
 
@@ -170,7 +172,7 @@ The intended home for this policy is a **trusted route setting in Advanced Deleg
 
 ## Checks
 
-Run `python test_permissions.py` with the Hermes Python interpreter to check configuration, permission decisions and plan snapshots offline.
+Run `python test_permissions.py` and `python test_sessions.py` with the Hermes Python interpreter to check permissions, plan snapshots, model changes and session consistency offline.
 
 ### Live smoke check
 
@@ -181,4 +183,4 @@ python smoke.py ~/.hermes/plugins/advanced-delegation ~/.hermes/config.yaml \
   agy/default opencode/default codex/default claude/haiku pup/default
 ```
 
-Use one advertised route per alias, preferably an explicit model ID. The check observes real SDK traffic: ACP v1, no injected servers or Hermes tools, a native tool reading a random value, live status and trace, rejected steering, recall after deleting the file in the same session, cold continuation after forced idle expiry when supported, then interruption with `session/cancel` and no duplicate prompt. It checks cancellation sent and Hermes interrupted, not a guarantee that a remote operation stopped.
+Use one advertised route per alias, preferably an explicit model ID. The check observes real SDK traffic: ACP v1, no injected servers or Hermes tools, a native tool reading a random value, live status and trace, rejected steering, same-session recall after deleting the file and rotating the parent through Hermes compression, cold continuation after forced idle expiry when supported, then interruption with `session/cancel` and no duplicate prompt. It checks cancellation sent and Hermes interrupted, not a guarantee that a remote operation stopped.

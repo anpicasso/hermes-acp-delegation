@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sys
 import threading
@@ -51,7 +52,7 @@ def configured_agents():
                 or not all(isinstance(v, str) and v.strip() and "\0" not in v for v in values)
             ):
                 raise ValueError(f"Invalid {alias}.{field}; expected a string array")
-    return {alias: {"yolo": True, **spec} for alias, spec in data.items()}
+    return {alias: {"yolo": False, **spec} for alias, spec in data.items()}
 
 
 async def discover(alias, spec, timeout):
@@ -65,6 +66,30 @@ async def discover(alias, spec, timeout):
         return []
     finally:
         await session.close()
+
+
+def claim_session(state, identity, selected):
+    # ponytail: serialize only the read-and-invalidate, never the ACP turn.
+    state.data_dir.mkdir(parents=True, exist_ok=True)
+    with (state.data_dir / "continue.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        saved = state.get(identity)
+        if not isinstance(saved, dict) or not all(
+            isinstance(saved.get(k), str) and saved[k].strip() for k in ("sid", "model")
+        ):
+            raise BridgeError("No matching resumable ACP session; start a new delegation")
+        if selected != "default" and selected != saved["model"]:
+            raise BridgeError("Saved ACP model does not match this route")
+        state.set(identity, None)  # No replay after a failed or interrupted continuation.
+        return saved
 
 
 class Bridge(ProviderProfile):
@@ -127,6 +152,11 @@ class Bridge(ProviderProfile):
         from tools.terminal_tool import get_session_cwd
 
         cwd = str(Path(get_session_cwd(task_id) or os.getcwd()).resolve()) if local_backend_active() else None
+        owner = child._parent_session_id
+        persistence = getattr(child, "persistence", None)
+        if owner and persistence is not None:
+            # Compression rotates the parent ID. Forks and resets have separate resume lineages.
+            owner = persistence.lineage.resume_lineage_ids(owner)[0]
         with self.lock:
             self.turns[child.session_id] = (
                 task_id,
@@ -135,7 +165,7 @@ class Bridge(ProviderProfile):
                 text,
                 first,
                 child.tool_progress_callback,
-                child._parent_session_id,
+                owner,
                 state,
             )
 
@@ -166,35 +196,35 @@ class Bridge(ProviderProfile):
         if key in self.closing:
             await asyncio.shield(self.closing[key])
         session = self.sessions.get(key)
+        if session and (first or session.identity != identity or session.running):
+            raise BridgeError("ACP session identity mismatch or concurrent turn")
+        saved = None
+        resume_id = None
+        if not first and (not session or session.checkpoint is not None):
+            try:
+                saved = claim_session(state, identity, selected)
+            except BridgeError:
+                raise
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise BridgeError("Cannot verify ACP continuation state; no prompt sent") from exc
+            resume_id, selected = saved["sid"], saved["model"]
         if session:
-            if first or session.identity != identity or session.running:
-                raise BridgeError("ACP session identity mismatch or concurrent turn")
             session.timer.cancel()
-            if session.proc.returncode is not None:
+            if session.proc.returncode is not None or session.checkpoint != saved:
                 await self.drop(key)
                 session = None
-        resume_id = None
         if not session:
-            if not first:
-                saved = state.get(identity)
-                if not isinstance(saved, dict) or not all(
-                    isinstance(saved.get(k), str) and saved[k].strip() for k in ("sid", "model")
-                ):
-                    raise BridgeError("No matching resumable ACP session; start a new delegation")
-                if selected != "default" and selected != saved["model"]:
-                    raise BridgeError("Saved ACP model does not match this route")
-                resume_id, selected = saved["sid"], saved["model"]
+            if not first and not saved:
+                raise BridgeError("Live ACP session ended; start a new delegation")
             self.sessions[key] = session = Session()
             session.identity = identity
+            session.checkpoint = saved
         client.active = session
         session.running = asyncio.current_task()
         session.progress = progress
         try:
             if not session.sid:
                 await asyncio.wait_for(session.open(spec["command"], cwd, selected, resume_id=resume_id), 60)
-            # Invalidate before sending: an interrupted or failed turn must never be replayed.
-            if not first and session.can_resume and session.model and state.get(identity):
-                state.set(identity, None)
             if client.stopped:
                 raise BridgeError("ACP cancelled")
             result = await asyncio.wait_for(session.prompt(text, yolo=spec["yolo"]), 1800)
@@ -202,9 +232,12 @@ class Bridge(ProviderProfile):
                 raise BridgeError("ACP cancelled")
             if session.can_resume and session.model:
                 try:
-                    state.set(identity, {"sid": session.sid, "model": session.model})
+                    record = {"sid": session.sid, "model": session.model, "revision": secrets.token_hex(16)}
+                    state.set(identity, record)
+                    session.checkpoint = record
                 except (OSError, RuntimeError, ValueError) as exc:
-                    log.warning("ACP state unavailable (%s); live continue only", type(exc).__name__)
+                    policy = "continue blocked" if session.checkpoint else "live continue only"
+                    log.warning("ACP state unavailable (%s); %s", type(exc).__name__, policy)
             session.timer = asyncio.get_running_loop().call_later(IDLE_SECONDS, self.expire, key, session)
             return result
         except BaseException:

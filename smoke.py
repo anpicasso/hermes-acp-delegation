@@ -81,6 +81,8 @@ os.chdir(cwd)
 import acp
 from agent.subagents.spawn import delegate_task
 from hermes_cli.plugins import get_plugin_manager
+from persistence.conversation.lineage import CompressionChild
+from persistence.conversation.messages import NewMessage
 from persistence.conversation.sessions import NewSession, SessionId
 from persistence_assembly import open_persistence, profile_scope
 from providers import get_provider_profile
@@ -97,7 +99,7 @@ for model in routes:
 sid = SessionId("acp-check")
 db = open_persistence(profile_scope())
 db.sessions.create(NewSession(session_id=sid, source="cli"))
-parent = AIAgent(
+parent: Any = AIAgent(
     model="gpt-5",
     api_key="offline-parent-only",
     provider="openai",
@@ -117,7 +119,7 @@ parent = AIAgent(
 def control(action, **kw):
     return json.loads(
         parent._invoke_tool(
-            "delegate_task", dict(action=action, **kw), sid, tool_call_id=secrets.token_hex(6)
+            "delegate_task", dict(action=action, **kw), parent.session_id, tool_call_id=secrets.token_hex(6)
         )
     )
 
@@ -127,10 +129,14 @@ def run(**kw):
 
 
 def check(alias):
-    sent = []
+    sent, caps = [], []
     started, cancelled = Event(), Event()
 
     def observe(event):
+        if event.direction == "incoming":
+            result = event.message.get("result")
+            if isinstance(result, dict) and "protocolVersion" in result:
+                caps.append((result.get("agentCapabilities") or {}).get("sessionCapabilities") or {})
         if event.direction == "outgoing" and "method" in event.message:
             method = event.message["method"]
             sent.append((method, event.message["params"]))
@@ -142,10 +148,10 @@ def check(alias):
     # Only attach a wire observer. All traffic still goes to the real ACP server.
     spawn = partial(acp.spawn_agent_process, observers=[observe])
     with patch.object(acp, "spawn_agent_process", spawn):
-        exercise(alias, sent, started, cancelled)
+        exercise(alias, sent, started, cancelled, caps)
 
 
-def exercise(alias, sent, started, cancelled):
+def exercise(alias, sent, started, cancelled, caps):
     token = secrets.token_hex(8)
     path = cwd / (alias + ".txt")
     path.write_text(token)
@@ -178,6 +184,14 @@ def exercise(alias, sent, started, cancelled):
     assert prompts == [{"sessionId": session, "prompt": [{"type": "text", "text": goal}]}], prompts
     print(alias, "PASS ACP v1, isolated brief, native tool, list, trace, unsupported steer", flush=True)
     path.unlink()
+    rotated = SessionId(secrets.token_hex(12))
+    db.lineage.publish_compression_child(
+        parent.session_id,
+        CompressionChild(rotated, "cli"),
+        [NewMessage("user", "Conversation so far", compressed_summary=True)],
+        require_compression_lease=False,
+    )
+    parent.session_id = rotated
     followup = "Without using tools repeat that exact line again. Nothing else."
     result = run(action="continue", subagent_id=child, message=followup)
     entry = result["results"][0]
@@ -188,6 +202,10 @@ def exercise(alias, sent, started, cancelled):
     ), sent[-1]
     print(alias, "PASS same-session continue after removing file", flush=True)
     key, live = next((k, s) for k, s in bridge.sessions.items() if s.sid == session)
+    assert caps and live.can_resume == (caps[0].get("resume") is not None)
+    assert live.can_close == (caps[0].get("close") is not None)
+    route = next(o["model"] for o in options if o["name"] == alias)
+    assert isinstance(route, str) and route.partition("/")[2] in ("default", live.model)
     expected_prompts = 3
     if live.can_resume and live.model:
 
