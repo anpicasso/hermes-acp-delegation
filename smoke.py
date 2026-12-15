@@ -89,6 +89,7 @@ os.chdir(cwd)
 
 import acp
 from agent.delegation_registry import get_active_provider
+from agent.subagents.child_run import _ChildRun
 from agent.subagents.routes import resolve_task_routes
 from agent.subagents.spawn import delegate_task
 from hermes_cli.plugins import get_plugin_manager
@@ -118,7 +119,7 @@ parent: Any = AIAgent(
     base_url="http://127.0.0.1:1/v1",
     session_id=sid,
     platform="cli",
-    enabled_toolsets=["delegate"],
+    enabled_toolsets=["delegation"],
     session_db=db,
     persistence=db,
     skip_context_files=True,
@@ -127,6 +128,12 @@ parent: Any = AIAgent(
     quiet_mode=True,
 )
 
+
+tool = next(t["function"] for t in parent.tools if t["function"]["name"] == "delegate_task")
+task = tool["parameters"]["properties"]["tasks"]["items"]
+assert set(task["properties"]["option"]["enum"]) == set(selected), task
+assert "option" not in task.get("required", []), task
+print("PASS model-visible delegate_task schema with optional routes")
 
 cfg = yaml.safe_load((home / "config.yaml").read_text())["delegation"]
 cfg["model"] = "gpt-5-mini"
@@ -200,8 +207,29 @@ def exercise(alias, sent, started, cancelled, caps):
     path = cwd / (alias + ".txt")
     path.write_text(token)
     goal = f"Read only {path.name} in the current directory with your own file tool. Reply with its exact line only. No edits."
+
+    def check_steer(row):
+        response = control("steer", subagent_id=row["subagent_id"], message="Do not deliver this.")
+        assert response.get("status") == "unsupported", response
+        assert not row["accepting_steer"] and row["protocol"] == "acp/1", row
+
+    # Pause after Hermes publishes the child, before workspace setup or any LLM call.
+    ready, release = Event(), Event()
+    seed = _ChildRun.seed_workspace
+
+    def pause(child_run):
+        ready.set()
+        assert release.wait(15)
+        seed(child_run)
+
     with ThreadPoolExecutor(1) as pool:
-        job = pool.submit(run, tasks=[{"option": alias, "goal": goal}])
+        with patch.object(_ChildRun, "seed_workspace", pause):
+            job = pool.submit(run, tasks=[{"option": alias, "goal": goal}])
+            try:
+                assert ready.wait(15) and not started.is_set()
+                check_steer(control("list")["subagents"][0])
+            finally:
+                release.set()
         deadline = time.monotonic() + 65
         while not job.done() and time.monotonic() < deadline:
             rows = control("list").get("subagents", [])
@@ -212,9 +240,7 @@ def exercise(alias, sent, started, cancelled, caps):
             raise AssertionError(str(job.result())[:650])
         row = rows[0]
         child = row["subagent_id"]
-        assert not row["accepting_steer"] and row["protocol"] == "acp/1", row
-        response = control("steer", subagent_id=child, message="Do not deliver this.")
-        assert response.get("status") == "unsupported", response
+        check_steer(row)
         result = job.result()
     entry = result["results"][0]
     assert entry["status"] == "completed" and token in entry["summary"], str(entry)[:760]
@@ -273,6 +299,15 @@ def exercise(alias, sent, started, cancelled, caps):
         )
         expected_prompts += 1
         print(alias, "PASS cold continue, same ID and model, marker recalled", flush=True)
+        if len(sys.argv) < 3:
+            proc = bridge.sessions[key].proc
+            manager.discover_and_load(force=True)
+            assert proc.returncode is not None and not bridge.sessions
+            assert not bridge.thread.is_alive() and bridge.loop.is_closed()
+            bridge.shutdown()  # A second cleanup must not recreate the loop.
+            fresh = get_active_provider({"backend": "acp"})
+            assert fresh is not None and fresh is not bridge
+            print("PASS hot reload closed the previous process, thread and loop")
     else:
         print(alias, "No resumable model; live continue only", flush=True)
     started.clear()

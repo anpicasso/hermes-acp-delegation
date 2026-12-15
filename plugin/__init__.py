@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent.futures import wait
 from functools import partial
-from weakref import WeakKeyDictionary
+from weakref import WeakKeyDictionary, WeakValueDictionary, ref
 
 import acp
 from agent.delegation_provider import DelegationProvider, DelegationRouteError
@@ -22,6 +22,7 @@ from agent.subagent_lifecycle import get_active_subagent_parent
 from agent.transports import register_transport
 from agent.transports.chat_completions import ChatCompletionsTransport
 from hermes_cli.config import load_config_readonly
+from hermes_cli.plugin_session import in_delegated_child
 from openai.types.chat import ChatCompletion
 from persistence_assembly import open_persistence, profile_scope
 
@@ -99,6 +100,14 @@ def claim_session(state, identity, selected):
 
 class DelegatedResponse(ChatCompletionsTransport):
     api_mode = "acp_delegation"
+    pending = threading.local()
+
+    def __init__(self):
+        super().__init__()
+        # Hermes constructs the child's transport just before subagent_start on the same thread.
+        # The hook supplies the IDs but not the route. Never infer ACP from a model name.
+        if in_delegated_child():
+            self.pending.transport = ref(self)
 
     def validate_response(self, response):
         # Hermes falls through to the next handler on middleware exceptions.
@@ -138,8 +147,12 @@ class Bridge(DelegationProvider):
         self.agents = configured_agents()
         self.lock = threading.Lock()
         self.loop = None
+        self.closed = False
+        self.stop = asyncio.Event()
+        self.jobs = set()
         self.turns = WeakKeyDictionary()
         self.active = {}
+        self.children = WeakValueDictionary()
         self.sessions = {}
         self.closing = {}
 
@@ -190,27 +203,71 @@ class Bridge(DelegationProvider):
                 yield f"{alias}/{model}"
 
     def submit(self, coroutine):
+        async def tracked():
+            job = asyncio.current_task()
+            self.jobs.add(job)
+            try:
+                return await coroutine
+            finally:
+                self.jobs.discard(job)
+
         with self.lock:
+            if self.closed:
+                coroutine.close()
+                raise BridgeError("ACP Delegation unloaded")
             if self.loop is None:
                 self.loop = asyncio.new_event_loop()
-                threading.Thread(target=self.loop.run_forever, name="acp-delegation", daemon=True).start()
+                self.thread = threading.Thread(
+                    target=self.serve, args=(self.loop,), name="acp-delegation", daemon=True
+                )
+                self.thread.start()
                 atexit.register(self.shutdown)
-            return asyncio.run_coroutine_threadsafe(coroutine, self.loop)
+            return asyncio.run_coroutine_threadsafe(tracked(), self.loop)
+
+    def serve(self, loop):
+        async def run_until_unload():
+            await self.stop.wait()
+            await asyncio.sleep(0)  # Let submissions accepted just before shutdown enter tracked().
+            # Cancel turns before closing their SDK connections. Idle expiry may already own a close.
+            jobs = tuple(self.jobs)
+            for job in jobs:
+                job.cancel()
+            await asyncio.gather(*jobs, return_exceptions=True)
+            for key, session in list(self.sessions.items()):
+                self.expire(key, session)
+            await asyncio.gather(*self.closing.values())
+
+        with asyncio.Runner(loop_factory=lambda: loop) as runner:
+            runner.run(run_until_unload())
 
     def shutdown(self):
-        async def close_all():
-            await asyncio.gather(*(self.drop(k) for k in list(self.sessions)), *self.closing.values())
-
-        try:
-            self.submit(close_all()).result(8)
-        finally:
-            self.loop.call_soon_threadsafe(self.loop.stop)
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if self.loop is None:
+                return
+            atexit.unregister(self.shutdown)
+            self.loop.call_soon_threadsafe(self.stop.set)
+        if threading.current_thread() is not self.thread:
+            self.thread.join(timeout=8)
+            if self.thread.is_alive():
+                log.warning("ACP cleanup still running after 8 seconds")
 
     def fetch_models(self, *, timeout=8.0):
         async def fetch():
             return await asyncio.gather(*(discover(k, s, timeout) for k, s in self.agents.items()))
 
         return list(self.paths(self.submit(fetch()).result()))
+
+    def on_start(self, child_subagent_id, parent_session_id, **kwargs):
+        pending = vars(DelegatedResponse.pending).pop("transport", None)
+        transport = pending() if pending else None
+        with self.lock:
+            self.children.pop(child_subagent_id, None)
+            if transport is not None:
+                transport.owner = parent_session_id
+                self.children[child_subagent_id] = transport
 
     def bind(
         self, ctx, task_id, session_id, turn_id, user_message, is_first_turn, parent_session_id=None, **kwargs
@@ -393,8 +450,9 @@ class Bridge(DelegationProvider):
             return next_call(args)
         action = str(args.get("action", "")).strip().lower()
         if action == "steer":
+            key = str(args.get("subagent_id", "")).strip()
             with self.lock:
-                owner = self.active.get(str(args.get("subagent_id", "")).strip())
+                owner = self.active.get(key) or getattr(self.children.get(key), "owner", None)
             if owner is not None:
                 if owner != session_id:
                     return json.dumps({"error": "No controllable child in this session."})
@@ -408,7 +466,7 @@ class Bridge(DelegationProvider):
         result = next_call(args)
         if action == "list":
             with self.lock:
-                active = set(self.active)
+                active = set(self.active).union(self.children)
             if not active:
                 return result
             payload = json.loads(result)
@@ -423,7 +481,9 @@ def register(ctx):
     if str((load_config_readonly().get("plugins") or {}).get("isolation", "")).strip().lower() == "host":
         raise RuntimeError("ACP Delegation requires plugins.isolation: in_process")
     bridge = Bridge()
+    ctx.on_unload(bridge.shutdown)
     ctx.register_delegation_provider(bridge)
+    ctx.register_hook("subagent_start", bridge.on_start)
     ctx.register_hook("pre_llm_call", partial(bridge.bind, ctx))
     ctx.register_middleware("tool_execution", bridge.controls)
     ctx.register_middleware("llm_execution", bridge.execute)

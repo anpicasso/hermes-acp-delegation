@@ -96,6 +96,8 @@ delegation:
   fallback_providers: []
 ```
 
+**Privacy:** When `/review` uses ACP, Hermes includes up to the last 10 user and assistant messages in the brief sent to the external agent. It may also include the names of loaded skills. Keep reviews on a native route if that context should not go to the external agent.
+
 To send **only reviews** to ACP, keep your normal delegation settings and configure [`/review`](https://hermes-agent.nousresearch.com/docs/user-guide/features/delegation#review-model) separately. A pinned reviewer bypasses the selected backend:
 
 ```yaml
@@ -138,7 +140,7 @@ The same mixed example works here. Unlike the `acp` backend, `model_map` uses it
 
 ## Control and trust boundaries
 
-- **Spawn:** one stdio process and ACP session per child. Only the current delegated text (goal, explicit context or follow-up) goes into `session/prompt`. No Hermes system prompt, automatic history replay, tool schemas, credential injection or MCP forwarding (`mcpServers: []`). No client filesystem or terminal capability. The plugin never turns agent output into Hermes tool calls.
+- **Spawn:** one stdio process and ACP session per child. Only the current delegated text (goal, explicit context, review brief or follow-up) goes into `session/prompt`. No Hermes system prompt, automatic history replay, tool schemas, credential injection or MCP forwarding (`mcpServers: []`). No client filesystem or terminal capability. The plugin never turns agent output into Hermes tool calls.
 - **List and trace:** use `delegate_task` as usual. Live ACP children report `protocol: acp/1` and `accepting_steer: false`. Hermes' live transcript receives agent text, tool categories/status and context usage when emitted, not raw tool arguments. Turn token counts are returned when available. Treat transcripts and results as sensitive, untrusted content.
 - **Plans:** when the agent sends a [plan](https://agentclientprotocol.com/protocol/v1/agent-plan), the trace shows a preview such as `[ACP Plan 1/3] ✓ Read | → Fix | ○ Check`. Each update replaces the previous plan, including an empty one. Identical snapshots are skipped. Plan text is not appended to the answer.
 - **Continue:** send a follow-up to the completed child. The plugin reuses the live session for up to five idle minutes, then requires [native resume](#continuing-after-idle-expiry-or-a-restart). Startup timeout: 60 seconds; turn timeout: 30 minutes.
@@ -147,7 +149,7 @@ The same mixed example works here. Unlike the `acp` backend, `model_map` uses it
 
 ### Continuing after idle expiry or a restart
 
-The plugin asks for [`session/close`](https://agentclientprotocol.com/protocol/v1/session-setup) when advertised, including after discovery, idle expiry, interruption and normal shutdown. It releases the process even if close fails. A successful turn alone does not close the session.
+The plugin asks for [`session/close`](https://agentclientprotocol.com/protocol/v1/session-setup) when advertised, including after discovery, idle expiry, interruption, plugin unload and normal shutdown. It releases the process even if close fails. A successful turn alone does not close the session.
 
 After a successful turn, `acp-delegation` saves the ACP session ID, original model and a revision in profile-scoped `ctx.state` if the agent advertises `session/resume` and reports a model. The key binds the child and task to the parent conversation (including compression), route, workspace and launcher. No prompt, tool output or transcript is stored here. Hermes and the agent can still keep their own history.
 
@@ -179,7 +181,7 @@ A future integration could forward requests to the originating session if Hermes
 
 ## Checks
 
-Tested with Hermes `f6a0b110`, Advanced Delegation `1.2.1` and SDK `0.9.0`. The plugin registers a delegation backend, a response transport, a hook and middleware. The active child's attributes and the persisted subagent record used to verify ownership and workspace are version-sensitive. Rerun these checks after upgrading Hermes.
+Tested with Hermes `f6a0b110`, Advanced Delegation `1.2.1` and SDK `0.9.0`. The plugin registers a delegation backend, a response transport, hooks and middleware. Early steering detection relies on Hermes constructing the child transport on the same thread before `subagent_start`. The active child's attributes and the persisted subagent record used to verify ownership and workspace are version-sensitive. Rerun these checks after upgrading Hermes.
 
 From the repository root, using the Hermes interpreter:
 
@@ -203,4 +205,4 @@ python smoke.py ~/.hermes/plugins/advanced-delegation ~/.hermes/config.yaml \
   agy/default opencode/default codex/default claude/haiku pup/default
 ```
 
-The check observes real SDK traffic: ACP v1, no injected servers or Hermes tools, a native tool reading a random value, live status and trace, rejected steering, same-session recall after deleting the file and rotating the parent through Hermes compression, cold continuation after forced idle expiry when supported, then interruption with `session/cancel` and no duplicate prompt. It checks cancellation sent and Hermes interrupted, not a guarantee that a remote operation stopped.
+The check observes real SDK traffic: ACP v1, no injected servers or Hermes tools, a native tool reading a random value, the model-visible tool schema, live status and trace, rejected steering at startup and during the prompt, same-session recall after deleting the file and rotating the parent through Hermes compression, cold continuation after forced idle expiry when supported, then interruption with `session/cancel` and no duplicate prompt. With the offline peer it also verifies that a hot reload releases the previous process, thread and event loop. It checks cancellation sent and Hermes interrupted, not a guarantee that a remote operation stopped.

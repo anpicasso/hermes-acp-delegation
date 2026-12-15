@@ -1,6 +1,6 @@
 name: acp-delegation
 kind: standalone
-version: 0.4.0
+version: 0.4.1
 author: anpicasso
 description: Delegate complete tasks to external ACP agents through Hermes' native delegation system.
 homepage: https://github.com/anpicasso/hermes-acp-delegation
@@ -8,5 +8,5 @@ config_schema:
   agents:
     type: dict
     description: Trusted ACP aliases with command (argv), optional models and yolo (defaults to false).
-provides_hooks: [pre_llm_call]
+provides_hooks: [subagent_start, pre_llm_call]
 provides_middleware: [tool_execution, llm_execution]
