@@ -1,0 +1,6 @@
+name: acp-bridge
+kind: model-provider
+version: 0.1.0
+author: anpicasso
+description: Delegate complete tasks to ACP v1 agents, without exporting Hermes tools.
+homepage: https://github.com/anpicasso/hermes-acp-bridge

@@ -1,0 +1,204 @@
+"""Opt-in live integration check. Run with the Hermes interpreter and real agent logins."""
+
+# ruff: noqa: E402 -- isolate HERMES_HOME before importing Hermes
+import json
+import os
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+from threading import Event
+from unittest.mock import patch
+
+import yaml
+
+if __name__ != "__main__" or len(sys.argv) < 4 or not __debug__:
+    raise SystemExit("python smoke.py /path/to/advanced-delegation agents.yaml alias/model [...]")
+
+root = Path(__file__).resolve().parent
+routes = sys.argv[3:]
+agents = yaml.safe_load(Path(sys.argv[2]).read_text())
+work = tempfile.TemporaryDirectory(prefix="acp-smoke-")
+home = Path(work.name) / "hermes"
+for name, source in (
+    ("advanced-delegation", Path(sys.argv[1])),
+    ("acp-bridge", root / "provider"),
+    ("acp-bridge-controls", root / "controls"),
+):
+    shutil.copytree(source, home / "plugins" / name, ignore=shutil.ignore_patterns(".git", "__pycache__"))
+options = [
+    {
+        "name": model.split("/", 1)[0],
+        "description": "Read a test fixture",
+        "provider": "acp-bridge",
+        "model": model,
+        "fallback_providers": [],
+    }
+    for model in routes
+]
+(home / "acp-bridge.yaml").write_text(yaml.safe_dump({o["name"]: agents[o["name"]] for o in options}))
+(home / "config.yaml").write_text(
+    yaml.safe_dump(
+        {
+            "model": {"provider": "openai", "default": "gpt-5"},
+            "plugins": {"enabled": ["advanced-delegation", "acp-bridge", "acp-bridge-controls"]},
+            "delegation": {
+                "backend": "model_map",
+                "gateway_mode": "inline",
+                "max_iterations": 2,
+                "backends": {"model_map": {"options": options}},
+            },
+        }
+    )
+)
+for key in list(os.environ):
+    if key not in {
+        "HOME",
+        "PATH",
+        "TMPDIR",
+        "USER",
+        "LOGNAME",
+        "LANG",
+        "SHELL",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "XDG_RUNTIME_DIR",
+    }:
+        del os.environ[key]
+os.environ.update(HERMES_HOME=str(home), OPENAI_API_KEY="offline-parent-only")
+cwd = home.parent / "task"
+cwd.mkdir()
+os.chdir(cwd)
+
+import acp
+from agent.subagents.spawn import delegate_task
+from hermes_cli.plugins import get_plugin_manager
+from persistence.conversation.sessions import NewSession, SessionId
+from persistence_assembly import open_persistence, profile_scope
+from providers import get_provider_profile
+from run_agent import AIAgent
+
+manager = get_plugin_manager()
+manager.discover_and_load()
+bridge = get_provider_profile("acp-bridge")
+assert bridge, [p for p in manager.list_plugins() if p.get("name", "").startswith("acp-")]
+models = bridge.fetch_models(timeout=45) or []
+for model in routes:
+    print(model, "advertised:", model in models, flush=True)
+    assert model in models
+sid = SessionId("acp-check")
+db = open_persistence(profile_scope())
+db.sessions.create(NewSession(session_id=sid, source="cli"))
+parent = AIAgent(
+    model="gpt-5",
+    api_key="offline-parent-only",
+    provider="openai",
+    base_url="http://127.0.0.1:1/v1",
+    session_id=sid,
+    platform="cli",
+    enabled_toolsets=["delegate"],
+    session_db=db,
+    persistence=db,
+    skip_context_files=True,
+    skip_memory=True,
+    skip_background_review=True,
+    quiet_mode=True,
+)
+
+
+def control(action, **kw):
+    return json.loads(
+        parent._invoke_tool(
+            "delegate_task", dict(action=action, **kw), sid, tool_call_id=secrets.token_hex(6)
+        )
+    )
+
+
+def run(**kw):
+    return json.loads(delegate_task(parent_agent=parent, background=False, **kw))
+
+
+def check(alias):
+    sent = []
+    started, cancelled = Event(), Event()
+
+    def observe(event):
+        if event.direction == "outgoing" and "method" in event.message:
+            method = event.message["method"]
+            sent.append((method, event.message["params"]))
+            if method == "session/prompt":
+                started.set()
+            elif method == "session/cancel":
+                cancelled.set()
+
+    # Only attach a wire observer. All traffic still goes to the real ACP server.
+    spawn = partial(acp.spawn_agent_process, observers=[observe])
+    with patch.object(acp, "spawn_agent_process", spawn):
+        exercise(alias, sent, started, cancelled)
+
+
+def exercise(alias, sent, started, cancelled):
+    token = secrets.token_hex(8)
+    path = cwd / (alias + ".txt")
+    path.write_text(token)
+    goal = f"Read only {path.name} in the current directory with your own file tool. Reply with its exact line only. No edits."
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(run, tasks=[{"option": alias, "goal": goal}])
+        deadline = time.monotonic() + 65
+        while not job.done() and time.monotonic() < deadline:
+            rows = control("list").get("subagents", [])
+            if rows and started.is_set():
+                break
+            time.sleep(0.1)
+        else:
+            raise AssertionError(str(job.result())[:650])
+        row = rows[0]
+        child = row["subagent_id"]
+        assert not row["accepting_steer"] and row["protocol"] == "acp/1", row
+        response = control("steer", subagent_id=child, message="Do not deliver this.")
+        assert response.get("status") == "unsupported", response
+        result = job.result()
+    entry = result["results"][0]
+    assert entry["status"] == "completed" and token in entry["summary"], str(entry)[:760]
+    trace = Path(row["live_transcript"]).read_text()
+    assert "acp." in trace, trace[:550]
+    assert "missed_steer" not in entry
+    assert sent[0] == ("initialize", {"protocolVersion": 1}), sent[0]
+    assert sent[1] == ("session/new", {"cwd": str(cwd), "mcpServers": []}), sent[1]
+    prompts = [params for method, params in sent if method == "session/prompt"]
+    session = prompts[0]["sessionId"]
+    assert prompts == [{"sessionId": session, "prompt": [{"type": "text", "text": goal}]}], prompts
+    print(alias, "PASS ACP v1, isolated brief, native tool, list, trace, unsupported steer", flush=True)
+    path.unlink()
+    followup = "Without using tools repeat that exact line again. Nothing else."
+    result = run(action="continue", subagent_id=child, message=followup)
+    entry = result["results"][0]
+    assert entry["status"] == "completed" and token in entry["summary"], str(entry)[:650]
+    assert sent[-1] == (
+        "session/prompt",
+        {"sessionId": session, "prompt": [{"type": "text", "text": followup}]},
+    ), sent[-1]
+    print(alias, "PASS same-session continue after removing file", flush=True)
+    started.clear()
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(run, action="continue", subagent_id=child, message="Reply only OK. No tools.")
+        assert started.wait(15), str(job.result())[:650]
+        response = control("stop", subagent_id=child)
+        assert response.get("status") == "interrupt_requested", response
+        assert cancelled.wait(6) and ("session/cancel", {"sessionId": session}) in sent, sent[-1]
+        entry = job.result(timeout=15)["results"][0]
+        assert entry["status"] == "interrupted", str(entry)[:650]
+    assert sum(method == "session/prompt" for method, _ in sent) == 3
+    print(alias, "PASS stop, session/cancel sent, no replay", flush=True)
+
+
+try:
+    for option in options:
+        check(option["name"])
+finally:
+    parent.close()
+    db.close()
+    os.chdir(root)

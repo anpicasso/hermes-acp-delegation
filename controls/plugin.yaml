@@ -1,0 +1,9 @@
+name: acp-bridge-controls
+kind: standalone
+version: 0.1.0
+author: anpicasso
+description: Bind delegated turns and live controls to the ACP Bridge provider.
+homepage: https://github.com/anpicasso/hermes-acp-bridge
+provides_hooks: [pre_llm_call]
+provides_tools: []
+provides_middleware: [tool_execution]
