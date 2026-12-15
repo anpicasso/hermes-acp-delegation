@@ -10,10 +10,10 @@ from acp.schema import AgentPlanUpdate, PermissionOption, PlanEntry, ToolCallUpd
 
 
 async def check(home):
-    from provider import Session, configured_agents
+    from plugin import Session, configured_agents
 
     path = Path(home) / "config.yaml"
-    prefix = "plugins:\n  entries:\n    acp-bridge:\n      settings:\n        agents:\n"
+    prefix = "plugins:\n  entries:\n    acp-delegation:\n      settings:\n        agents:\n"
     path.write_text(prefix + '          agent: {command: [agent], yolo: "false"}')
     try:
         configured_agents()

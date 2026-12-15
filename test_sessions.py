@@ -7,6 +7,7 @@ import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import SimpleNamespace
 from typing import cast
 
 import acp
@@ -18,7 +19,7 @@ class Peer:
         self.conn = conn
 
     async def initialize(self, **kw):
-        caps = schema.SessionCapabilities(resume={})
+        caps = schema.SessionCapabilities(resume={}, close={})
         return schema.InitializeResponse(
             protocol_version=1, agent_capabilities=schema.AgentCapabilities(session_capabilities=caps)
         )
@@ -49,8 +50,18 @@ class Peer:
         self.model = value
         return schema.SetSessionConfigOptionResponse(config_options=self.options())
 
+    async def close_session(self, **kw):
+        return schema.CloseSessionResponse()
+
+    async def cancel(self, **kw):
+        self.cancelled.set()
+
     async def prompt(self, session_id, prompt, **kw):
         text = prompt[0].text
+        if text == "Reply only OK. No tools.":
+            self.cancelled = asyncio.Event()
+            await asyncio.wait_for(self.cancelled.wait(), 6)
+            return schema.PromptResponse(stop_reason="cancelled")
         if text == "fail":
             return schema.PromptResponse(stop_reason="refusal")
         if text == "switch":
@@ -59,7 +70,15 @@ class Peer:
                 session_update="config_option_update", config_options=self.options()
             )
             await self.conn.session_update(session_id=session_id, update=update)
-        elif text != "recall":
+        elif text.startswith("Read only test.txt "):
+            update = acp.start_tool_call("read", "Read fixture", kind="read", status="in_progress")
+            await self.conn.session_update(session_id=session_id, update=update)
+            self.value = Path("test.txt").read_text()
+            Path("value").write_text(self.value)
+            await asyncio.sleep(0.5)  # Keep the child live for list/steer.
+            update = acp.update_tool_call("read", status="completed")
+            await self.conn.session_update(session_id=session_id, update=update)
+        elif text != "recall" and not text.startswith("Without using tools "):
             self.value = text
             Path("value").write_text(text)
         answer = acp.update_agent_message_text(f"{self.model}:{self.value}")
@@ -70,19 +89,21 @@ class Peer:
 async def check(home):
     from hermes_cli.plugins_state import PluginState
 
-    from provider import Bridge, BridgeError, Client, claim_session
+    from plugin import Bridge, BridgeError, claim_session
 
     agent = {"command": [sys.executable, str(Path(__file__).resolve()), "peer"]}
     settings = {"agents": {"test": agent}}
-    config = {"plugins": {"entries": {"acp-bridge": {"settings": settings}}}}
+    config = {"plugins": {"entries": {"acp-delegation": {"settings": settings}}}}
     (home / "config.yaml").write_text(json.dumps(config))
     a, b = Bridge(), Bridge()
-    state = PluginState("acp-bridge-controls")
+    state = PluginState("acp-delegation")
 
     async def turn(bridge, message, first=False, key="child"):
         route = "test/m1"
-        args = ("task", route, str(home), message, first, None, "owner", state)
-        answer, _ = await bridge.run(Client(bridge), key, route, args)
+        args = ("task", route, str(home), message, first, "owner", state)
+        answer, _ = await bridge.run(
+            SimpleNamespace(is_interrupted=False, tool_progress_callback=None), key, route, args
+        )
         return answer
 
     def claim(_):

@@ -1,4 +1,4 @@
-"""Opt-in live integration check. Run with the Hermes interpreter and real agent logins."""
+"""Hermes integration check. Uses the offline peer unless given config.yaml and routes."""
 
 # ruff: noqa: E402 -- isolate HERMES_HOME before importing Hermes
 import json
@@ -17,26 +17,32 @@ from unittest.mock import patch
 
 import yaml
 
-if __name__ != "__main__" or len(sys.argv) < 4 or not __debug__:
-    raise SystemExit("python smoke.py /path/to/advanced-delegation config.yaml alias/model [...]")
+if __name__ != "__main__" or len(sys.argv) == 3 or not __debug__:
+    raise SystemExit("python smoke.py [-|/path/to/advanced-delegation] [config.yaml alias/model ...]")
 
 root = Path(__file__).resolve().parent
 routes = sys.argv[3:]
-config = yaml.safe_load(Path(sys.argv[2]).read_text())
-agents = config["plugins"]["entries"]["acp-bridge"]["settings"]["agents"]
+if routes:
+    config = yaml.safe_load(Path(sys.argv[2]).read_text())
+    agents = config["plugins"]["entries"]["acp-delegation"]["settings"]["agents"]
+else:
+    routes = ["test/m1"]
+    agents = {"test": {"command": [sys.executable, "-B", str(root / "test_sessions.py"), "peer"]}}
 work = tempfile.TemporaryDirectory(prefix="acp-smoke-")
 home = Path(work.name) / "hermes"
-for name, source in (
-    ("advanced-delegation", Path(sys.argv[1])),
-    ("acp-bridge", root / "provider"),
-    ("acp-bridge-controls", root / "controls"),
-):
+advanced = len(sys.argv) > 1 and sys.argv[1] != "-"
+sources = {"acp-delegation": root / "plugin"}
+if advanced:
+    sources["advanced-delegation"] = Path(sys.argv[1])
+for name, source in sources.items():
     shutil.copytree(source, home / "plugins" / name, ignore=shutil.ignore_patterns(".git", "__pycache__"))
 options = [
     {
         "name": model.split("/", 1)[0],
         "description": "Read a test fixture",
-        "provider": "acp-bridge",
+        "api_mode": "acp_delegation",
+        "base_url": "acp-delegation://local/v1",
+        "api_key": "unused-local-acp",
         "model": model,
         "fallback_providers": [],
     }
@@ -48,14 +54,17 @@ selected = {o["name"]: agents[o["name"]] for o in options}
         {
             "model": {"provider": "openai", "default": "gpt-5"},
             "plugins": {
-                "enabled": ["advanced-delegation", "acp-bridge", "acp-bridge-controls"],
-                "entries": {"acp-bridge": {"settings": {"agents": selected}}},
+                "enabled": list(sources),
+                "entries": {"acp-delegation": {"settings": {"agents": selected}}},
             },
             "delegation": {
-                "backend": "model_map",
+                "backend": "model_map" if advanced else "acp",
                 "gateway_mode": "inline",
                 "max_iterations": 2,
-                "backends": {"model_map": {"options": options}},
+                "backends": {
+                    "model_map": {"options": options},
+                    "acp": {"routes": {o["name"]: o["model"] for o in options}},
+                },
             },
         }
     )
@@ -79,6 +88,8 @@ cwd.mkdir()
 os.chdir(cwd)
 
 import acp
+from agent.delegation_registry import get_active_provider
+from agent.subagents.routes import resolve_task_routes
 from agent.subagents.spawn import delegate_task
 from hermes_cli.plugins import get_plugin_manager
 from persistence.conversation.lineage import CompressionChild
@@ -90,7 +101,8 @@ from run_agent import AIAgent
 
 manager = get_plugin_manager()
 manager.discover_and_load()
-bridge: Any = get_provider_profile("acp-bridge")
+assert get_provider_profile("acp-delegation") is None
+bridge: Any = get_active_provider({"backend": "acp"})
 assert bridge, [p for p in manager.list_plugins() if p.get("name", "").startswith("acp-")]
 models = bridge.fetch_models(timeout=45) or []
 for model in routes:
@@ -114,6 +126,32 @@ parent: Any = AIAgent(
     skip_background_review=True,
     quiet_mode=True,
 )
+
+
+cfg = yaml.safe_load((home / "config.yaml").read_text())["delegation"]
+cfg["model"] = "gpt-5-mini"
+cfg["fallback_providers"] = [{"provider": "openai", "model": "gpt-5"}]
+if not advanced:
+    default = get_active_provider({"backend": "default"})
+    pinned = {**cfg, "provider": "openai", "service_tier": "priority"}
+    assert bridge.route_task({}, pinned) == default.route_task({}, pinned)
+resolved, err = resolve_task_routes(
+    [
+        {"goal": "native"},
+        {"option": options[0]["name"], "goal": "external"},
+        {"option": "<unknown>", "goal": "refused"},
+    ],
+    cfg,
+    parent,
+)
+assert not err, err
+native, external, refused = resolved
+assert not native.error and not external.error and refused.error
+assert native.creds.get("model") == (None if advanced else "gpt-5-mini"), native.creds.get("model")
+assert external.creds.get("model") == routes[0] and external.routing_cfg["api_mode"] == "acp_delegation"
+assert native.routing_cfg.get("fallback_providers") == cfg["fallback_providers"]
+assert external.routing_cfg.get("fallback_providers") == []
+print("PASS mixed native/ACP routes and unknown option rejection", cfg["backend"])
 
 
 def control(action, **kw):
@@ -149,6 +187,12 @@ def check(alias):
     spawn = partial(acp.spawn_agent_process, observers=[observe])
     with patch.object(acp, "spawn_agent_process", spawn):
         exercise(alias, sent, started, cancelled, caps)
+        if len(sys.argv) < 3:
+            sent.clear()
+            failed = run(tasks=[{"option": alias, "goal": "fail"}])["results"][0]
+            assert failed["status"] == "failed" and "refusal" in str(failed), failed
+            assert sum(m == "session/prompt" for m, _ in sent) == 1
+            print("PASS terminal refusal without replay")
 
 
 def exercise(alias, sent, started, cancelled, caps):

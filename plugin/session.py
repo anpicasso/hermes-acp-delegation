@@ -134,7 +134,7 @@ class Session(acp.Client):
         if self.progress:
             try:
                 self.progress(event, name, preview, None, **kw)
-            except Exception:
+            except Exception:  # noqa: BLE001 - trace failures must not interrupt the agent
                 log.warning("Hermes progress callback failed")
 
     async def session_update(self, session_id, update, **kw):
@@ -228,6 +228,6 @@ class Session(acp.Client):
         finally:
             try:
                 await self.stack.aclose()
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - preserve the original turn result
                 # SDK close can race a server closing its own message queue at EOF.
                 log.warning("ACP shutdown: %s", type(exc).__name__)
