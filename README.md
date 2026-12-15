@@ -163,13 +163,13 @@ With either backend, use the Hermes child ID from `delegate_task` → `list` whe
 {"action":"steer","subagent_id":"<child ID>","message":"Focus on cancellation. Do not edit files."}
 ```
 
-ACP v1 does not define a universal steering method. The plugin checks the agent's handshake, not the configured alias. It never forwards an ACP correction to the native Hermes queue or retries it as a follow-up.
+ACP v1 does not define a universal steering method. **Every agent** is checked for `_meta.steering.supported: true` at initialization, regardless of name or alias. Only if that check fails does the plugin try the Kiro or Antigravity fallback. It never forwards an ACP correction to the native Hermes queue or retries it as a follow-up.
 
 - **Shared extension:** OpenCode, Pi via `pi-acp`, Codex via [codex-acp](https://github.com/agentclientprotocol/codex-acp) and Claude via [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) use the [proposed `_session/steering` method](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) when they advertise `_meta.steering.supported: true`. `injected` means the agent accepted the correction, not that the model acted on it. The plugin requests `idleBehavior: promptRequired`; `not_injected` means no turn accepted it. If the agent reports `started_new_turn` despite this guard, do not resend.
 - **Kiro:** `_session/steer` requires Kiro metadata and either the advertised method or the explicit V3 flag above. `queued` confirms receipt by Kiro, not injection.
 - **Antigravity ACP Server ≥ 1.5.0:** one [concurrent prompt](https://github.com/pingdotgg/t3code/blob/49ead5c093c27cc1fd5a68f02d6035f6616354ae/apps/server/src/provider/acp/AntigravityAcpSupport.ts#L86-L103) per running prompt, in the same session. The plugin waits for both responses. `submitted` does not confirm injection: if the agent has already gone idle, it may start a new turn.
 
-During startup or without a supported method (e.g. Pup), `steer` returns `unsupported`. Use `continue` after completion. A rejection returns `failed`; a timeout or ambiguous reply returns `unknown`. Check the result before sending anything else. Steering does not change permissions.
+During startup or when neither the shared extension nor a fallback is available, `steer` returns `unsupported`. Use `continue` after completion. A rejection returns `failed`; a timeout or ambiguous reply returns `unknown`. Check the result before sending anything else. Steering does not change permissions.
 
 ### Continuing after idle expiry or a restart
 
