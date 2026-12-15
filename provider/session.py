@@ -26,6 +26,8 @@ class Session(acp.Client):
         self.stack = AsyncExitStack()
         self.sid = self.progress = self.running = self.timer = None
         self.text = []
+        self.model = self.plan = None
+        self.can_resume = self.can_close = self.in_prompt = False
         self.auto_approve = False
         self.denied = False
 
@@ -43,7 +45,7 @@ class Session(acp.Client):
             reply.cancel()
             await asyncio.gather(reply, exited, return_exceptions=True)
 
-    async def open(self, command, cwd, model="default"):
+    async def open(self, command, cwd, model="default", *, resume_id=None):
         # SDK inherits a small OS allowlist, not the parent's API keys or Hermes environment.
         env = {
             k: os.environ[k]
@@ -73,20 +75,38 @@ class Session(acp.Client):
         )
         if hello.protocol_version != 1:
             raise ValueError("Server did not negotiate ACP v1")
+        caps = getattr(hello.agent_capabilities, "session_capabilities", None)
+        self.can_close = getattr(caps, "close", None) is not None
+        self.can_resume = getattr(caps, "resume", None) is not None
         # No client filesystem, terminal, injected servers, tools or system messages.
-        session = await self.request(self.conn.new_session(cwd=cwd, mcp_servers=[]))
-        self.sid = session.session_id
+        if resume_id is None:
+            session = await self.request(self.conn.new_session(cwd=cwd, mcp_servers=[]))
+            self.sid = session.session_id
+        else:
+            if not self.can_resume:
+                raise ValueError("Agent no longer supports session/resume")
+            session = await self.request(
+                self.conn.resume_session(cwd=cwd, session_id=resume_id, mcp_servers=[])
+            )
+            self.sid = resume_id
         option = model_option(session.config_options)
         available = choices(option) if option else []
-        if model != "default":
+        # A resumed agent can silently reset its model, even on a /default route.
+        if model != "default" or resume_id is not None:
             if not option or model not in available:
+                if resume_id is not None:
+                    raise ValueError(
+                        "Original model unavailable on resume; no prompt sent. Start a new delegation."
+                    )
                 raise ValueError("Model not advertised by this session; use an exact ID or /default")
             if model != option.current_value:
                 response = await self.request(
                     self.conn.set_config_option(config_id=option.id, session_id=self.sid, value=model)
                 )
-                if getattr(model_option(response.config_options), "current_value", None) != model:
+                option = model_option(response.config_options)
+                if not option or option.current_value != model:
                     raise ValueError("ACP did not confirm the requested model")
+        self.model = option.current_value if option else None
         return available
 
     def emit(self, event, name=None, preview=None, **kw):
@@ -97,7 +117,7 @@ class Session(acp.Client):
                 log.warning("Hermes progress callback failed")
 
     async def session_update(self, session_id, update, **kw):
-        if session_id != self.sid or not self.running:
+        if session_id != self.sid or not self.in_prompt:
             return
         kind = update.session_update
         if kind == "agent_message_chunk" and update.content.type == "text":
@@ -109,12 +129,22 @@ class Session(acp.Client):
                 self.emit("tool.started", name, update.status or "started")
             if update.status in ("completed", "failed"):
                 self.emit("tool.completed", name, update.status, is_error=update.status == "failed")
+        elif kind == "plan":
+            # Each ACP plan replaces the previous snapshot, including an empty list.
+            if self.plan != update.entries:
+                self.plan = update.entries
+                icons = {"completed": "✓", "in_progress": "→", "pending": "○"}
+                done = sum(e.status == "completed" for e in self.plan)
+                steps = " | ".join(
+                    f"{icons.get(e.status, '?')} {' '.join(e.content.split())}" for e in self.plan
+                )
+                self.emit("subagent.text", preview=f" [ACP Plan {done}/{len(self.plan)}] {steps[:500]} ")
         elif kind == "usage_update":
             self.emit("subagent.text", preview=f" [ACP context {update.used}/{update.size}] ")
 
     async def request_permission(self, options, session_id, tool_call, **kw):
         # Only an unambiguous one-shot grant. Never remember consent or change modes.
-        if not self.sid or session_id != self.sid:
+        if not self.in_prompt or not self.sid or session_id != self.sid:
             return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
         if self.auto_approve and tool_call.kind != "switch_mode":
             once = [o.option_id for o in options if o.kind == "allow_once"]
@@ -127,15 +157,17 @@ class Session(acp.Client):
         self.emit("subagent.text", preview=" [ACP permission required; not granted] ")
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
 
-    async def prompt(self, text):
+    async def prompt(self, text, *, yolo):
         if not self.sid:
             raise ValueError("Missing ACP session")
         self.text.clear()
         self.denied = False
+        self.in_prompt = True
+        self.auto_approve = yolo
         try:
             result = await self.request(self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(text)]))
         finally:
-            self.auto_approve = False
+            self.in_prompt = self.auto_approve = False
         answer = "".join(self.text).strip()
         if result.stop_reason != "end_turn" or not answer:
             raise ValueError(f"ACP stopped: {result.stop_reason} ({len(answer)} text characters)")
@@ -146,7 +178,7 @@ class Session(acp.Client):
     async def cancel(self):
         self.auto_approve = False
         running = self.running
-        if self.sid and running:
+        if self.sid and self.in_prompt and running:
             with suppress(Exception):
                 await asyncio.wait_for(self.conn.cancel(session_id=self.sid), 2)
             asyncio.get_running_loop().call_later(3, running.cancel)
@@ -158,7 +190,14 @@ class Session(acp.Client):
         if self.timer:
             self.timer.cancel()
         try:
-            await self.stack.aclose()
-        except Exception as exc:
-            # SDK close can race a server closing its own message queue at EOF.
-            log.warning("ACP shutdown: %s", type(exc).__name__)
+            if self.sid and self.can_close and self.proc.returncode is None:
+                await asyncio.wait_for(self.request(self.conn.close_session(session_id=self.sid)), 2)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not mask the turn result
+            if not isinstance(exc, acp.RequestError) or exc.code != -32002:  # already closed
+                log.warning("ACP session/close: %s", type(exc).__name__)
+        finally:
+            try:
+                await self.stack.aclose()
+            except Exception as exc:
+                # SDK close can race a server closing its own message queue at EOF.
+                log.warning("ACP shutdown: %s", type(exc).__name__)

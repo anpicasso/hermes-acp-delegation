@@ -12,16 +12,18 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
 from threading import Event
+from typing import Any
 from unittest.mock import patch
 
 import yaml
 
 if __name__ != "__main__" or len(sys.argv) < 4 or not __debug__:
-    raise SystemExit("python smoke.py /path/to/advanced-delegation agents.yaml alias/model [...]")
+    raise SystemExit("python smoke.py /path/to/advanced-delegation config.yaml alias/model [...]")
 
 root = Path(__file__).resolve().parent
 routes = sys.argv[3:]
-agents = yaml.safe_load(Path(sys.argv[2]).read_text())
+config = yaml.safe_load(Path(sys.argv[2]).read_text())
+agents = config["plugins"]["entries"]["acp-bridge"]["settings"]["agents"]
 work = tempfile.TemporaryDirectory(prefix="acp-smoke-")
 home = Path(work.name) / "hermes"
 for name, source in (
@@ -40,12 +42,15 @@ options = [
     }
     for model in routes
 ]
-(home / "acp-bridge.yaml").write_text(yaml.safe_dump({o["name"]: agents[o["name"]] for o in options}))
+selected = {o["name"]: agents[o["name"]] for o in options}
 (home / "config.yaml").write_text(
     yaml.safe_dump(
         {
             "model": {"provider": "openai", "default": "gpt-5"},
-            "plugins": {"enabled": ["advanced-delegation", "acp-bridge", "acp-bridge-controls"]},
+            "plugins": {
+                "enabled": ["advanced-delegation", "acp-bridge", "acp-bridge-controls"],
+                "entries": {"acp-bridge": {"settings": {"agents": selected}}},
+            },
             "delegation": {
                 "backend": "model_map",
                 "gateway_mode": "inline",
@@ -83,7 +88,7 @@ from run_agent import AIAgent
 
 manager = get_plugin_manager()
 manager.discover_and_load()
-bridge = get_provider_profile("acp-bridge")
+bridge: Any = get_provider_profile("acp-bridge")
 assert bridge, [p for p in manager.list_plugins() if p.get("name", "").startswith("acp-")]
 models = bridge.fetch_models(timeout=45) or []
 for model in routes:
@@ -182,6 +187,32 @@ def exercise(alias, sent, started, cancelled):
         {"sessionId": session, "prompt": [{"type": "text", "text": followup}]},
     ), sent[-1]
     print(alias, "PASS same-session continue after removing file", flush=True)
+    key, live = next((k, s) for k, s in bridge.sessions.items() if s.sid == session)
+    expected_prompts = 3
+    if live.can_resume and live.model:
+
+        async def expire():
+            live.timer.cancel()
+            bridge.expire(key, live)
+            await bridge.closing[key]
+
+        bridge.submit(expire()).result(12)
+        assert live.proc.returncode is not None
+        if live.can_close:
+            assert ("session/close", {"sessionId": session}) in sent
+        result = run(action="continue", subagent_id=child, message=followup)
+        entry = result["results"][0]
+        assert entry["status"] == "completed" and token in entry["summary"], str(entry)[:650]
+        assert ("session/resume", {"sessionId": session, "cwd": str(cwd), "mcpServers": []}) in sent
+        assert bridge.sessions[key].model == live.model
+        assert sent[-1] == (
+            "session/prompt",
+            {"sessionId": session, "prompt": [{"type": "text", "text": followup}]},
+        )
+        expected_prompts += 1
+        print(alias, "PASS cold continue, same ID and model, marker recalled", flush=True)
+    else:
+        print(alias, "No resumable model; live continue only", flush=True)
     started.clear()
     with ThreadPoolExecutor(1) as pool:
         job = pool.submit(run, action="continue", subagent_id=child, message="Reply only OK. No tools.")
@@ -191,7 +222,8 @@ def exercise(alias, sent, started, cancelled):
         assert cancelled.wait(6) and ("session/cancel", {"sessionId": session}) in sent, sent[-1]
         entry = job.result(timeout=15)["results"][0]
         assert entry["status"] == "interrupted", str(entry)[:650]
-    assert sum(method == "session/prompt" for method, _ in sent) == 3
+    assert sum(method == "session/new" for method, _ in sent) == 1
+    assert sum(method == "session/prompt" for method, _ in sent) == expected_prompts
     print(alias, "PASS stop, session/cancel sent, no replay", flush=True)
 
 

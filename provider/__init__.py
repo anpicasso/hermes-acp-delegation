@@ -2,6 +2,8 @@
 
 import asyncio
 import atexit
+import hashlib
+import json
 import logging
 import os
 import re
@@ -13,8 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import acp
-import yaml
-from hermes_constants import get_hermes_home
+from hermes_cli.config import load_config_readonly
 from openai.types.chat import ChatCompletion
 from providers import register_provider
 from providers.base import ProviderProfile
@@ -30,18 +31,17 @@ class BridgeError(RuntimeError):
 
 
 def configured_agents():
-    path = get_hermes_home() / "acp-bridge.yaml"
-    if not path.is_file():
-        return {}
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("Expected an alias map in acp-bridge.yaml")
+    data = load_config_readonly()
+    for part in ("plugins", "entries", "acp-bridge", "settings", "agents"):
+        data = data.get(part, {})
+        if not isinstance(data, dict):
+            raise TypeError(f"Expected a mapping for {part} in config.yaml")
     for alias, spec in data.items():
         if not isinstance(alias, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", alias):
             raise ValueError("Invalid ACP alias")
         if not isinstance(spec, dict) or set(spec) - {"command", "models", "yolo"}:
             raise ValueError(f"Invalid ACP settings for {alias}")
-        if not isinstance(spec.get("yolo", False), bool):
+        if "yolo" in spec and not isinstance(spec["yolo"], bool):
             raise ValueError(f"Invalid {alias}.yolo; expected a boolean")
         for field in ("command", "models"):
             values = spec.get(field, [] if field == "models" else None)
@@ -51,7 +51,7 @@ def configured_agents():
                 or not all(isinstance(v, str) and v.strip() and "\0" not in v for v in values)
             ):
                 raise ValueError(f"Invalid {alias}.{field}; expected a string array")
-    return data
+    return {alias: {"yolo": True, **spec} for alias, spec in data.items()}
 
 
 async def discover(alias, spec, timeout):
@@ -86,6 +86,7 @@ class Bridge(ProviderProfile):
         self.loop = None
         self.turns = {}
         self.sessions = {}
+        self.closing = {}
 
     def paths(self, lists):
         for alias, models in zip(self.agents, lists):
@@ -102,7 +103,7 @@ class Bridge(ProviderProfile):
 
     def shutdown(self):
         async def close_all():
-            await asyncio.gather(*(self.drop(k) for k in list(self.sessions)))
+            await asyncio.gather(*(self.drop(k) for k in list(self.sessions)), *self.closing.values())
 
         try:
             self.submit(close_all()).result(8)
@@ -121,7 +122,7 @@ class Bridge(ProviderProfile):
     def create_client(self, **kwargs):
         return Client(self)
 
-    def bind(self, child, task_id, text, first):
+    def bind(self, child, task_id, text, first, state):
         from agent.subagents.worktree import local_backend_active
         from tools.terminal_tool import get_session_cwd
 
@@ -134,6 +135,8 @@ class Bridge(ProviderProfile):
                 text,
                 first,
                 child.tool_progress_callback,
+                child._parent_session_id,
+                state,
             )
 
     async def drop(self, key):
@@ -144,39 +147,64 @@ class Bridge(ProviderProfile):
     def expire(self, key, session):
         if self.sessions.get(key) is session and not session.running:
             del self.sessions[key]
-            asyncio.create_task(session.close())
+            # Don't resume the same ID while its previous process is still closing it.
+            self.closing[key] = asyncio.create_task(session.close())
+            self.closing[key].add_done_callback(lambda _: self.closing.pop(key, None))
 
     async def run(self, client, key, model, turn):
-        task_id, expected, cwd, text, first, progress = turn
+        task_id, expected, cwd, text, first, progress, owner, state = turn
         alias, _, selected = model.partition("/")
         if model != expected or alias not in self.agents or not selected:
             raise BridgeError("Invalid ACP route; expected configured alias/model")
         if not cwd or not isinstance(text, str) or not text.strip():
             raise BridgeError("ACP requires a local workspace and a nonempty text task")
+        spec = self.agents[alias]
+        # Bind the saved session to the same child, owner, route, workspace and launcher.
+        # Store a digest, not the command line, prompt or conversation.
+        binding = [key, task_id, owner, model, cwd, spec["command"]]
+        identity = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+        if key in self.closing:
+            await asyncio.shield(self.closing[key])
         session = self.sessions.get(key)
-        identity = task_id, model, cwd
         if session:
             if first or session.identity != identity or session.running:
                 raise BridgeError("ACP session identity mismatch or concurrent turn")
             session.timer.cancel()
-        else:
-            # ponytail: continue only a live session. No replay of stale transcripts.
+            if session.proc.returncode is not None:
+                await self.drop(key)
+                session = None
+        resume_id = None
+        if not session:
             if not first:
-                raise BridgeError("ACP session expired; start a new delegation")
+                saved = state.get(identity)
+                if not isinstance(saved, dict) or not all(
+                    isinstance(saved.get(k), str) and saved[k].strip() for k in ("sid", "model")
+                ):
+                    raise BridgeError("No matching resumable ACP session; start a new delegation")
+                if selected != "default" and selected != saved["model"]:
+                    raise BridgeError("Saved ACP model does not match this route")
+                resume_id, selected = saved["sid"], saved["model"]
             self.sessions[key] = session = Session()
             session.identity = identity
         client.active = session
         session.running = asyncio.current_task()
         session.progress = progress
         try:
-            if first:
-                await asyncio.wait_for(session.open(self.agents[alias]["command"], cwd, selected), 60)
-            session.auto_approve = self.agents[alias].get("yolo", False)
+            if not session.sid:
+                await asyncio.wait_for(session.open(spec["command"], cwd, selected, resume_id=resume_id), 60)
+            # Invalidate before sending: an interrupted or failed turn must never be replayed.
+            if not first and session.can_resume and session.model and state.get(identity):
+                state.set(identity, None)
             if client.stopped:
                 raise BridgeError("ACP cancelled")
-            result = await asyncio.wait_for(session.prompt(text), 1800)
+            result = await asyncio.wait_for(session.prompt(text, yolo=spec["yolo"]), 1800)
             if client.stopped:
                 raise BridgeError("ACP cancelled")
+            if session.can_resume and session.model:
+                try:
+                    state.set(identity, {"sid": session.sid, "model": session.model})
+                except (OSError, RuntimeError, ValueError) as exc:
+                    log.warning("ACP state unavailable (%s); live continue only", type(exc).__name__)
             session.timer = asyncio.get_running_loop().call_later(IDLE_SECONDS, self.expire, key, session)
             return result
         except BaseException:

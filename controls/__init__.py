@@ -1,6 +1,7 @@
 """Hermes loads provider manifests separately from lifecycle plugins."""
 
 import json
+from functools import partial
 
 
 def child_for(task_id):
@@ -15,7 +16,7 @@ def child_for(task_id):
     return None
 
 
-def bind_turn(task_id, session_id, user_message, is_first_turn, **kwargs):
+def bind_turn(ctx, task_id, session_id, user_message, is_first_turn, **kwargs):
     if kwargs.get("platform") != "subagent":
         return
     child = child_for(task_id)
@@ -23,7 +24,9 @@ def bind_turn(task_id, session_id, user_message, is_first_turn, **kwargs):
         from providers import get_provider_profile
 
         # Take the original brief before other hooks augment the LLM request.
-        get_provider_profile("acp-bridge").bind(child, task_id, user_message, is_first_turn)
+        bind = getattr(get_provider_profile("acp-bridge"), "bind", None)
+        if bind:
+            bind(child, task_id, user_message, is_first_turn, ctx.state)
 
 
 def controls(tool_name, args, session_id, next_call, **kwargs):
@@ -53,5 +56,5 @@ def controls(tool_name, args, session_id, next_call, **kwargs):
 
 
 def register(ctx):
-    ctx.register_hook("pre_llm_call", bind_turn)
+    ctx.register_hook("pre_llm_call", partial(bind_turn, ctx))
     ctx.register_middleware("tool_execution", controls)
