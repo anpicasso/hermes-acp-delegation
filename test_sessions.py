@@ -20,8 +20,20 @@ class Peer:
 
     async def initialize(self, **kw):
         caps = schema.SessionCapabilities(resume={}, close={})
+        self.mode = sys.argv[2] if len(sys.argv) > 2 else ""
+        self.correction = asyncio.Future()
+        info = meta = agent_meta = None
+        if self.mode == "extension":
+            meta = {"steering": {"supported": True}}
+        elif self.mode == "kiro":
+            agent_meta = {"kiro": {"extensionMethods": ["_session/steer"]}}
+        elif self.mode == "agy":
+            info = schema.Implementation(name="Antigravity ACP Server", version="1.5.0")
         return schema.InitializeResponse(
-            protocol_version=1, agent_capabilities=schema.AgentCapabilities(session_capabilities=caps)
+            protocol_version=2 if self.mode == "v2" else 1,
+            agent_info=info,
+            field_meta=meta,
+            agent_capabilities=schema.AgentCapabilities(session_capabilities=caps, field_meta=agent_meta),
         )
 
     def options(self):
@@ -56,15 +68,41 @@ class Peer:
     async def cancel(self, **kw):
         self.cancelled.set()
 
+    async def ext_method(self, method, params):
+        assert params["sessionId"] == "test"
+        if self.mode == "kiro":
+            assert method == "session/steer" and set(params) == {"sessionId", "message"}
+            self.correction.set_result(params["message"])
+            return {"queued": True, "messageId": "first"}
+        assert self.mode == "extension" and method == "session/steering"
+        assert params["_meta"] == {"steering": {"idleBehavior": "promptRequired"}}
+        message = params["prompt"][0]["text"]
+        if message == "idle":
+            return {"outcome": "promptRequired", "reason": "noRunningTurn"}
+        if message == "missing":
+            raise acp.RequestError.method_not_found(method)
+        if message == "timeout":
+            await asyncio.sleep(10)
+        self.correction.set_result(message)
+        return {"outcome": "injected"}
+
     async def prompt(self, session_id, prompt, **kw):
         text = prompt[0].text
-        if text == "Reply only OK. No tools.":
+        if text.startswith("wait for correction"):
+            self.value = await asyncio.wait_for(self.correction, 12)
+            if self.mode == "agy":
+                return schema.PromptResponse(stop_reason="end_turn")
+        elif self.mode == "agy":
+            self.correction.set_result(text)
+            await asyncio.sleep(0.1)  # Final output after the original prompt returns.
+            self.value = text
+        elif text == "Reply only OK. No tools.":
             self.cancelled = asyncio.Event()
             await asyncio.wait_for(self.cancelled.wait(), 6)
             return schema.PromptResponse(stop_reason="cancelled")
-        if text == "fail":
+        elif text == "fail":
             return schema.PromptResponse(stop_reason="refusal")
-        if text == "switch":
+        elif text == "switch":
             self.model = "m2"
             update = schema.ConfigOptionUpdate(
                 session_update="config_option_update", config_options=self.options()
@@ -75,7 +113,10 @@ class Peer:
             await self.conn.session_update(session_id=session_id, update=update)
             self.value = Path("test.txt").read_text()
             Path("value").write_text(self.value)
-            await asyncio.sleep(0.5)  # Keep the child live for list/steer.
+            if self.mode == "extension":
+                self.value += ":" + await asyncio.wait_for(self.correction, 12)
+            else:
+                await asyncio.sleep(0.5)  # Keep the child live for list/steer.
             update = acp.update_tool_call("read", status="completed")
             await self.conn.session_update(session_id=session_id, update=update)
         elif text != "recall" and not text.startswith("Without using tools "):
@@ -84,6 +125,54 @@ class Peer:
         answer = acp.update_agent_message_text(f"{self.model}:{self.value}")
         await self.conn.session_update(session_id=session_id, update=answer)
         return schema.PromptResponse(stop_reason="end_turn")
+
+
+async def check_steering(home):
+    from plugin.session import Session, steering_mode
+
+    for mode in ("v2", "", "extension", "kiro", "agy"):
+        session = Session()
+        try:
+            try:
+                await session.open([sys.executable, str(Path(__file__).resolve()), "peer", mode], str(home))
+            except ValueError as exc:
+                assert mode == "v2" and "negotiate ACP v1" in str(exc)
+                continue
+            assert mode != "v2" and session.steer_target is None
+            if not mode:
+                assert session.steering is None
+                assert (await session.steer(None, "ignored"))["status"] == "unsupported"
+                continue
+            job = asyncio.create_task(session.prompt("wait for correction", yolo=False))
+            await asyncio.sleep(0)
+            target = session.steer_target
+            assert target is not None
+            if mode == "extension":
+                assert (await session.steer(target, "idle"))["status"] == "not_injected"
+                assert (await session.steer(target, "missing"))["status"] == "unsupported"
+                assert session.steer_target is None
+                job.cancel()
+                await asyncio.gather(job, return_exceptions=True)
+                continue
+            reply = await session.steer(target, "only here")
+            assert reply["status"] == ("queued" if mode == "kiro" else "submitted"), reply
+            assert (await job)[0] == "m1:only here"
+            assert (await session.steer(target, "late"))["status"] == "unsupported"
+            if mode == "agy":
+                # End the turn between scheduling and actually sending the second prompt.
+                loop = asyncio.get_running_loop()
+                session.prompt_task = loop.create_future()
+                loop.call_soon(session.prompt_task.set_result, None)
+                assert (await session.steer(session.prompt_task, "late"))["status"] == "not_injected"
+        finally:
+            await session.close()
+    hello = schema.InitializeResponse(protocol_version=1, field_meta={"steering": {"supported": "false"}})
+    assert steering_mode(hello, ["agy", "acp"]) is None
+    hello.agent_info = schema.Implementation(name="Antigravity ACP Server", version="1.4.9")
+    assert steering_mode(hello, []) is None
+    hello.agent_capabilities = schema.AgentCapabilities(field_meta={"kiro": {}})
+    assert steering_mode(hello, []) is None and steering_mode(hello, ["--agent-engine=v3"]) == "kiro"
+    print("PASS ACP v1 guard, unsupported, idle, missing method, Kiro queue and Antigravity late output")
 
 
 async def check(home):
@@ -95,6 +184,7 @@ async def check(home):
     settings = {"agents": {"test": agent}}
     config = {"plugins": {"entries": {"acp-delegation": {"settings": settings}}}}
     (home / "config.yaml").write_text(json.dumps(config))
+    await check_steering(home)
     a, b = Bridge(), Bridge()
     state = PluginState("acp-delegation")
 
@@ -154,7 +244,7 @@ async def check(home):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O to enable checks")
-    if sys.argv[1:] == ["peer"]:
+    if sys.argv[1:2] == ["peer"]:
         # ponytail: this peer only implements the ACP methods exercised above.
         asyncio.run(acp.run_agent(cast(acp.Agent, Peer()), use_unstable_protocol=True))
     else:

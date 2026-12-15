@@ -338,7 +338,7 @@ class Bridge(DelegationProvider):
             bound_id, owner, turn = self.turns.pop(child, (None, None, None))
             if not turn or bound_id != turn_id or turn[0] != task_id or task_id in self.active:
                 return BridgeError("No matching delegated ACP turn; do not retry")
-            self.active[task_id] = owner
+            self.active[task_id] = (owner, None)
         try:
             future = self.submit(self.run(child, session_id, model, turn))
             while not future.done():
@@ -426,6 +426,9 @@ class Bridge(DelegationProvider):
                 await asyncio.wait_for(session.open(spec["command"], cwd, selected, resume_id=resume_id), 60)
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
+            with self.lock:
+                if task_id in self.active:
+                    self.active[task_id] = (self.active[task_id][0], session)
             result = await asyncio.wait_for(session.prompt(text, yolo=spec["yolo"]), 1800)
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
@@ -445,34 +448,51 @@ class Bridge(DelegationProvider):
         finally:
             session.running = session.progress = None
 
+    def control_target(self, key, session_id):
+        with self.lock:
+            owner, session = self.active.get(key, (getattr(self.children.get(key), "owner", None), None))
+            if owner != session_id or self.closed:
+                session = None
+            return owner, session, session.steer_target if session else None
+
     def controls(self, tool_name, args, session_id, next_call, **kwargs):
         if tool_name != "delegate_task":
             return next_call(args)
         action = str(args.get("action", "")).strip().lower()
         if action == "steer":
             key = str(args.get("subagent_id", "")).strip()
-            with self.lock:
-                owner = self.active.get(key) or getattr(self.children.get(key), "owner", None)
+            owner, session, target = self.control_target(key, session_id)
             if owner is not None:
                 if owner != session_id:
                     return json.dumps({"error": "No controllable child in this session."})
-                return json.dumps(
-                    {
-                        "action": action,
+                message = args.get("message")
+                if not isinstance(message, str) or not message.strip():
+                    return json.dumps({"error": "Steering requires a non-empty message."})
+                if target is None:
+                    reply = {
                         "status": "unsupported",
-                        "error": "No live steering in ACP v1. Use continue after the turn.",
+                        "error": "No steerable ACP turn. Use continue after completion.",
                     }
-                )
+                else:
+                    future = None
+                    try:
+                        future = self.submit(session.steer(target, message.strip()))
+                        reply = future.result(timeout=6)
+                    except Exception:  # noqa: BLE001 - never fall through to Hermes' native steer queue
+                        if future is not None:
+                            future.cancel()
+                        reply = {
+                            "status": "unknown",
+                            "error": "ACP steering unconfirmed. Do not resend automatically.",
+                        }
+                return json.dumps({"action": action, "subagent_id": key, **reply})
         result = next_call(args)
         if action == "list":
-            with self.lock:
-                active = set(self.active).union(self.children)
-            if not active:
-                return result
             payload = json.loads(result)
             for row in payload.get("subagents", []):
-                if row["subagent_id"] in active:
-                    row.update(accepting_steer=False, protocol="acp/1")
+                owner, _, target = self.control_target(row["subagent_id"], session_id)
+                if owner is not None:
+                    row.update(accepting_steer=bool(row.get("accepting_steer") and target), protocol="acp/1")
             return json.dumps(payload, ensure_ascii=False)
         return result
 

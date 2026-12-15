@@ -1,6 +1,6 @@
 name: acp-delegation
 kind: standalone
-version: 0.4.1
+version: 0.5.0
 author: anpicasso
 description: Delegate complete tasks to external ACP agents through Hermes' native delegation system.
 homepage: https://github.com/anpicasso/hermes-acp-delegation

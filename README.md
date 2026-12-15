@@ -38,10 +38,18 @@ plugins:
             command: [npx, -y, "@agentclientprotocol/codex-acp@2.15.0"]
           claude:
             command: [npx, -y, "@agentclientprotocol/claude-agent-acp@0.117.1"]
+          pi:
+            command: [npx, -y, "pi-acp@0.0.36"]
+          kiro:
+            command: [kiro-cli, acp, --agent-engine=v3]
           pup:
             command: [uvx, code-puppy, acp]
             yolo: false  # Optional: this is the default for every alias.
 ```
+
+[pi-acp](https://github.com/svkozak/pi-acp) needs Pi CLI (`@earendil-works/pi-coding-agent` ≥ 0.99.0). [Kiro's V3 flag](https://kiro.dev/docs/cli/v3/acp-migration/) selects the CLI engine, not the ACP version. All agents must negotiate **ACP v1**; the plugin requests version 1 and refuses other versions before opening a session.
+
+Other [ACP registry](https://github.com/agentclientprotocol/registry) candidates include GitHub Copilot CLI (`copilot --acp`), Gemini CLI (`gemini --acp`), Kimi Code (`kimi acp`), Factory Droid (`droid exec --output-format acp-daemon`) and Mistral Vibe (`vibe-acp`). These are starting points, not tested integrations or guarantees of steering support.
 
 Each command is a **trusted operator-defined argv array**, run without a shell. Check the executable is on the gateway's `PATH` or use an absolute path. Sign in through each agent first. Use a trusted launcher if the agent needs a different environment. Do not put secrets in argv or in delegation prompts. Pin and review packages before running them.
 
@@ -140,12 +148,28 @@ The same mixed example works here. Unlike the `acp` backend, `model_map` uses it
 
 ## Control and trust boundaries
 
-- **Spawn:** one stdio process and ACP session per child. Only the current delegated text (goal, explicit context, review brief or follow-up) goes into `session/prompt`. No Hermes system prompt, automatic history replay, tool schemas, credential injection or MCP forwarding (`mcpServers: []`). No client filesystem or terminal capability. The plugin never turns agent output into Hermes tool calls.
-- **List and trace:** use `delegate_task` as usual. Live ACP children report `protocol: acp/1` and `accepting_steer: false`. Hermes' live transcript receives agent text, tool categories/status and context usage when emitted, not raw tool arguments. Turn token counts are returned when available. Treat transcripts and results as sensitive, untrusted content.
+- **Spawn:** one stdio process and ACP session per child. Only the current delegated text (goal, explicit context, review brief, follow-up or Antigravity correction) goes into `session/prompt`. No Hermes system prompt, automatic history replay, tool schemas, credential injection or MCP forwarding (`mcpServers: []`). No client filesystem or terminal capability. The plugin never turns agent output into Hermes tool calls.
+- **List and trace:** use `delegate_task` as usual. Live ACP children report `protocol: acp/1` and a per-turn `accepting_steer` flag. Hermes' live transcript receives agent text, tool categories/status and context usage when emitted, not raw tool arguments. Turn token counts are returned when available. Treat transcripts and results as sensitive, untrusted content.
 - **Plans:** when the agent sends a [plan](https://agentclientprotocol.com/protocol/v1/agent-plan), the trace shows a preview such as `[ACP Plan 1/3] ✓ Read | → Fix | ○ Check`. Each update replaces the previous plan, including an empty one. Identical snapshots are skipped. Plan text is not appended to the answer.
 - **Continue:** send a follow-up to the completed child. The plugin reuses the live session for up to five idle minutes, then requires [native resume](#continuing-after-idle-expiry-or-a-restart). Startup timeout: 60 seconds; turn timeout: 30 minutes.
-- **Stop:** asks the active session to cancel via `session/cancel` and closes the process on interruption. It cannot roll back actions already taken. **Steer** returns `unsupported` for a live ACP child; never injects a concurrent prompt, queues a hidden follow-up or restarts a job. Use `continue` after completion.
-- **Not a sandbox:** local agents run as the same OS user, with their own access to disk and network. Hermes tool restrictions do not restrict them. Only delegate to trusted agents, in trusted workspaces. Use a separate OS sandbox where needed. No vendor extensions or CLI fallbacks.
+- **Stop:** asks the active session to cancel via `session/cancel` and closes the process on interruption. It cannot roll back actions already taken.
+- **Not a sandbox:** local agents run as the same OS user, with their own access to disk and network. Hermes tool restrictions do not restrict them. Only delegate to trusted agents, in trusted workspaces. Use a separate OS sandbox where needed. No CLI fallback.
+
+### Live steering
+
+With either backend, use the Hermes child ID from `delegate_task` → `list` when `accepting_steer` is true:
+
+```json
+{"action":"steer","subagent_id":"<child ID>","message":"Focus on cancellation. Do not edit files."}
+```
+
+ACP v1 does not define a universal steering method. The plugin checks the agent's handshake, not the configured alias. It never forwards an ACP correction to the native Hermes queue or retries it as a follow-up.
+
+- **Shared extension:** OpenCode, Pi via `pi-acp`, Codex via [codex-acp](https://github.com/agentclientprotocol/codex-acp) and Claude via [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp) use the [proposed `_session/steering` method](https://github.com/agentclientprotocol/agent-client-protocol/pull/1261) when they advertise `_meta.steering.supported: true`. `injected` means the agent accepted the correction, not that the model acted on it. The plugin requests `idleBehavior: promptRequired`; `not_injected` means no turn accepted it. If the agent reports `started_new_turn` despite this guard, do not resend.
+- **Kiro:** `_session/steer` requires Kiro metadata and either the advertised method or the explicit V3 flag above. `queued` confirms receipt by Kiro, not injection.
+- **Antigravity ACP Server ≥ 1.5.0:** one [concurrent prompt](https://github.com/pingdotgg/t3code/blob/49ead5c093c27cc1fd5a68f02d6035f6616354ae/apps/server/src/provider/acp/AntigravityAcpSupport.ts#L86-L103) per running prompt, in the same session. The plugin waits for both responses. `submitted` does not confirm injection: if the agent has already gone idle, it may start a new turn.
+
+During startup or without a supported method (e.g. Pup), `steer` returns `unsupported`. Use `continue` after completion. A rejection returns `failed`; a timeout or ambiguous reply returns `unknown`. Check the result before sending anything else. Steering does not change permissions.
 
 ### Continuing after idle expiry or a restart
 
@@ -193,7 +217,7 @@ python smoke.py                                      # Included backend, local A
 python smoke.py ~/.hermes/plugins/advanced-delegation # Optional model_map check, same peer
 ```
 
-These checks need no commercial inference. They cover permission policy, plan snapshots, model pinning, session revisions, mixed routing, refused options and failed prompts without replay. An interrupted turn and a deliberately refused task produce expected error log lines in the smoke check.
+These checks need no commercial inference. They cover permission policy, plan snapshots, model pinning, session revisions, mixed routing, concurrent steering with identical remote session IDs, timeout without replay, Kiro queueing, Antigravity late output, rejection of non-v1 agents, refused options and failed prompts without replay. An interrupted turn and a deliberately refused task produce expected error log lines in the smoke check.
 
 ### Live smoke check
 
@@ -205,4 +229,4 @@ python smoke.py ~/.hermes/plugins/advanced-delegation ~/.hermes/config.yaml \
   agy/default opencode/default codex/default claude/haiku pup/default
 ```
 
-The check observes real SDK traffic: ACP v1, no injected servers or Hermes tools, a native tool reading a random value, the model-visible tool schema, live status and trace, rejected steering at startup and during the prompt, same-session recall after deleting the file and rotating the parent through Hermes compression, cold continuation after forced idle expiry when supported, then interruption with `session/cancel` and no duplicate prompt. With the offline peer it also verifies that a hot reload releases the previous process, thread and event loop. It checks cancellation sent and Hermes interrupted, not a guarantee that a remote operation stopped.
+The check observes real SDK traffic: ACP v1, no injected servers or Hermes tools, a native tool reading a random value, the model-visible tool schema, live status and trace, rejected steering at startup (the live check does not send corrections during inference), same-session recall after deleting the file and rotating the parent through Hermes compression, cold continuation after forced idle expiry when supported, then interruption with `session/cancel` and no duplicate prompt. With the offline peer it also verifies that a hot reload releases the previous process, thread and event loop. It checks cancellation sent and Hermes interrupted, not a guarantee that a remote operation stopped.

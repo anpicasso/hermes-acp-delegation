@@ -27,7 +27,9 @@ if routes:
     agents = config["plugins"]["entries"]["acp-delegation"]["settings"]["agents"]
 else:
     routes = ["test/m1"]
-    agents = {"test": {"command": [sys.executable, "-B", str(root / "test_sessions.py"), "peer"]}}
+    agents = {
+        "test": {"command": [sys.executable, "-B", str(root / "test_sessions.py"), "peer", "extension"]}
+    }
 work = tempfile.TemporaryDirectory(prefix="acp-smoke-")
 home = Path(work.name) / "hermes"
 advanced = len(sys.argv) > 1 and sys.argv[1] != "-"
@@ -240,19 +242,36 @@ def exercise(alias, sent, started, cancelled, caps):
             raise AssertionError(str(job.result())[:650])
         row = rows[0]
         child = row["subagent_id"]
-        check_steer(row)
+        assert row["protocol"] == "acp/1", row
+        if len(sys.argv) < 3:
+            assert row["accepting_steer"], row
+            marker = secrets.token_hex(12)
+            args = {"action": "steer", "subagent_id": child, "message": marker}
+            denied = bridge.controls("delegate_task", args, "other-session", lambda _: "{}")
+            assert "error" in json.loads(denied)
+            assert "error" in control("steer", subagent_id=child, message=" ")
+            timed_out = control("steer", subagent_id=child, message="timeout")
+            assert timed_out["status"] == "unknown", timed_out
+            response = control(**args)
+            assert response["status"] == "injected", response
+            assert [
+                params["prompt"][0]["text"] for method, params in sent if method == "_session/steering"
+            ] == ["timeout", marker]
         result = job.result()
     entry = result["results"][0]
     assert entry["status"] == "completed" and token in entry["summary"], str(entry)[:760]
     trace = Path(row["live_transcript"]).read_text()
     assert "acp." in trace, trace[:550]
     assert "missed_steer" not in entry
+    if len(sys.argv) < 3:
+        assert marker in entry["summary"]
+        print("PASS live steering, owner check, timeout without replay and receipt in original turn")
     assert sent[0] == ("initialize", {"protocolVersion": 1}), sent[0]
     assert sent[1] == ("session/new", {"cwd": str(cwd), "mcpServers": []}), sent[1]
     prompts = [params for method, params in sent if method == "session/prompt"]
     session = prompts[0]["sessionId"]
     assert prompts == [{"sessionId": session, "prompt": [{"type": "text", "text": goal}]}], prompts
-    print(alias, "PASS ACP v1, isolated brief, native tool, list, trace, unsupported steer", flush=True)
+    print(alias, "PASS ACP v1, isolated brief, native tool, list, trace, startup steer blocked", flush=True)
     path.unlink()
     rotated = SessionId(secrets.token_hex(12))
     db.lineage.publish_compression_child(
@@ -324,9 +343,33 @@ def exercise(alias, sent, started, cancelled, caps):
     print(alias, "PASS stop, session/cancel sent, no replay", flush=True)
 
 
+def check_parallel():
+    # Both peers deliberately return the same ACP session ID in different processes.
+    goals = ["wait for correction A", "wait for correction B"]
+    markers = {goal: secrets.token_hex(12) for goal in goals}
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(run, tasks=[{"option": "test", "goal": goal} for goal in goals])
+        deadline = time.monotonic() + 10
+        while not job.done() and time.monotonic() < deadline:
+            rows = control("list")["subagents"]
+            if len(rows) == 2 and all(row["accepting_steer"] for row in rows):
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError((rows, job.result()))
+        for row in reversed(rows):
+            reply = control("steer", subagent_id=row["subagent_id"], message=markers[row["goal"]])
+            assert reply["status"] == "injected", reply
+        entries = job.result()["results"]
+        assert [entry["summary"] for entry in entries] == ["m1:" + markers[goal] for goal in goals], entries
+    print("PASS concurrent ACP children with identical remote IDs receive only their own correction")
+
+
 try:
     for option in options:
         check(option["name"])
+    if len(sys.argv) < 3:
+        check_parallel()
 finally:
     parent.close()
     db.close()

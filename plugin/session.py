@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 from contextlib import AsyncExitStack, suppress
 
 import acp
@@ -21,10 +22,33 @@ def choices(option):
     return [item.value for group in option.options for item in getattr(group, "options", [group])]
 
 
+def steering_mode(hello, command):
+    # ACP v1 has no standard steer. Prefer the advertised extension over agent-specific paths.
+    steering = (hello.field_meta or {}).get("steering")
+    if isinstance(steering, dict) and steering.get("supported") is True:
+        return "extension"
+    meta = getattr(hello.agent_capabilities, "field_meta", None) or {}
+    kiro = meta.get("kiro")
+    if isinstance(kiro, dict):
+        methods = kiro.get("extensionMethods")
+        if (isinstance(methods, list) and "_session/steer" in methods) or "--agent-engine=v3" in command:
+            return "kiro"
+    info = hello.agent_info
+    if (
+        info
+        and info.name == "Antigravity ACP Server"
+        and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", info.version)
+    ):
+        if tuple(map(int, info.version.split("."))) >= (1, 5, 0):
+            return "antigravity"
+    return None
+
+
 class Session(acp.Client):
     def __init__(self):
         self.stack = AsyncExitStack()
         self.sid = self.progress = self.running = self.timer = None
+        self.steering = self.prompt_task = self.extra = None
         self.text = []
         self.model = self.option = self.plan = self.checkpoint = None
         self.tool_kinds = {}
@@ -34,7 +58,7 @@ class Session(acp.Client):
 
     async def request(self, call):
         # The SDK stops reading on EOF but may leave an outstanding request unresolved.
-        reply = asyncio.create_task(call)
+        reply = asyncio.ensure_future(call)
         exited = asyncio.create_task(self.proc.wait())
         try:
             await asyncio.wait((reply, exited), return_when=asyncio.FIRST_COMPLETED)
@@ -76,6 +100,7 @@ class Session(acp.Client):
         )
         if hello.protocol_version != 1:
             raise ValueError("Server did not negotiate ACP v1")
+        self.steering = steering_mode(hello, command)
         caps = getattr(hello.agent_capabilities, "session_capabilities", None)
         self.can_close = getattr(caps, "close", None) is not None
         self.can_resume = getattr(caps, "resume", None) is not None
@@ -185,6 +210,75 @@ class Session(acp.Client):
         self.emit("subagent.text", preview=" [ACP permission required; not granted] ")
         return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome(outcome="cancelled"))
 
+    @property
+    def steer_target(self):
+        task = self.prompt_task
+        if self.steering and task and not task.done() and not self.extra and self.proc.returncode is None:
+            return task
+        return None
+
+    async def steer(self, target, message):
+        # A continuation reuses the session, not the prompt. Check again on the ACP loop.
+        if target is None or target is not self.steer_target:
+            return {"status": "unsupported", "error": "No steerable ACP turn. Use continue after completion."}
+        if self.steering == "antigravity":
+            # ponytail: one correction per prompt. The reply can outlive the original request.
+            async def send_if_active():
+                if target.done() or not self.steering:
+                    return None
+                return await self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(message)])
+
+            extra = self.extra = asyncio.create_task(send_if_active())
+            await asyncio.sleep(0)  # Let the send check the turn before acknowledging submission.
+            if extra.done() and extra.result() is None:
+                return {"status": "not_injected", "error": "Antigravity turn ended before submission."}
+            return {"status": "submitted", "note": "Submitted to Antigravity; injection is not confirmed."}
+        try:
+            async with asyncio.timeout(4):
+                # The SDK adds the leading underscore to extension method names.
+                if self.steering == "kiro":
+                    reply = await self.conn.ext_method(
+                        "session/steer", {"sessionId": self.sid, "message": message}
+                    )
+                    mid = reply.get("messageId")
+                    if reply.get("queued") is True and isinstance(mid, str) and mid.strip():
+                        return {"status": "queued", "note": "Queued by Kiro, not confirmed as injected."}
+                else:
+                    reply = await self.conn.ext_method(
+                        "session/steering",
+                        {
+                            "sessionId": self.sid,
+                            "prompt": [{"type": "text", "text": message}],
+                            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
+                        },
+                    )
+                    outcome = reply.get("outcome")
+                    if outcome == "injected":
+                        return {
+                            "status": "injected",
+                            "note": "The agent accepted the correction into the running turn.",
+                        }
+                    if outcome == "promptRequired":
+                        return {
+                            "status": "not_injected",
+                            "error": "Agent has no accepting turn. Use continue after completion.",
+                        }
+                    if outcome == "failed":
+                        return {"status": "failed", "error": "Agent rejected the correction."}
+                    if outcome == "startedNewTurn":
+                        self.auto_approve = False
+                        self.steering = None
+                        return {
+                            "status": "started_new_turn",
+                            "error": "Agent started another turn despite the idle guard. Do not resend.",
+                        }
+        except acp.RequestError as exc:
+            if exc.code == -32601:
+                self.steering = None
+                return {"status": "unsupported", "error": "Agent does not implement this steering method."}
+            raise
+        return {"status": "unknown", "error": "Unrecognized ACP steering reply. Do not resend."}
+
     async def prompt(self, text, *, yolo):
         if not self.sid:
             raise ValueError("Missing ACP session")
@@ -193,11 +287,27 @@ class Session(acp.Client):
         self.denied = False
         self.in_prompt = True
         self.auto_approve = yolo
+        self.prompt_task = asyncio.create_task(
+            self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(text)])
+        )
         try:
-            result = await self.request(self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(text)]))
+            result = await self.request(self.prompt_task)
+            if self.extra is not None:
+                second = await self.request(self.extra)
+                if (
+                    second is not None
+                    and result.stop_reason == "end_turn"
+                    and (second.usage or second.stop_reason != "end_turn")
+                ):
+                    result = second
         finally:
+            self.prompt_task = None
             self.in_prompt = self.auto_approve = False
             self.tool_kinds.clear()
+            if self.extra is not None:
+                self.extra.cancel()
+                await asyncio.gather(self.extra, return_exceptions=True)
+                self.extra = None
         answer = "".join(self.text).strip()
         if result.stop_reason != "end_turn" or not answer:
             raise ValueError(f"ACP stopped: {result.stop_reason} ({len(answer)} text characters)")
@@ -206,6 +316,7 @@ class Session(acp.Client):
         return answer, result.usage
 
     async def cancel(self):
+        self.steering = None
         self.auto_approve = False
         running = self.running
         if self.sid and self.in_prompt and running:
@@ -216,6 +327,7 @@ class Session(acp.Client):
             running.cancel()
 
     async def close(self):
+        self.steering = None
         self.auto_approve = False
         if self.timer:
             self.timer.cancel()
