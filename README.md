@@ -9,7 +9,7 @@ Delegate complete tasks to external [ACP v1](https://agentclientprotocol.com/pro
 
 ## Install
 
-Install in the **delegating profile**, with Git access to this repository and the official `agent-client-protocol` Python SDK available to Hermes:
+Install in the **delegating profile** on Hermes 1.0.4 or newer. The plugin declares the official `agent-client-protocol==0.9.0` Python SDK; approve the dependency if prompted:
 
 ```sh
 hermes plugins install anpicasso/hermes-acp-delegation/plugin --enable

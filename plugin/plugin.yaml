@@ -1,6 +1,8 @@
 name: acp-delegation
 kind: standalone
 version: 0.5.0
+requires_hermes: ">=1.0.4"
+python_dependencies: ["agent-client-protocol==0.9.0"]
 author: anpicasso
 description: Delegate complete tasks to external ACP agents through Hermes' native delegation system.
 homepage: https://github.com/anpicasso/hermes-acp-delegation
