@@ -53,15 +53,38 @@ Other [ACP registry](https://github.com/agentclientprotocol/registry) candidates
 
 Each command is a **trusted operator-defined argv array**, run without a shell. Check the executable is on the gateway's `PATH` or use an absolute path. Sign in through each agent first. Use a trusted launcher if the agent needs a different environment. Do not put secrets in argv or in delegation prompts. Pin and review packages before running them.
 
-- Routes use `alias/default` (leave the agent's model alone) or `alias/<exact model ID>`. IDs can contain `/` or `:`. Only the first slash separates the alias.
-- The smoke check discovers models by opening temporary ACP sessions in the current directory **without sending a prompt**. Building the `delegate_task` schema never launches agents. This can start tools or MCPs configured by the agent. To avoid launching an agent for discovery, add `models: ["my-model"]` alongside `command`, or `models: []` for default only. This sets the advertised list, not an access policy.
-- Explicit selections must be advertised by the session's model `configOptions` and confirmed if changed. Unknown models fail before the task runs. If the agent exposes no model selector, use `/default`.
+## Choose a delegation backend
 
-Restart the delegating process after changing an alias or its approval policy. Merge the examples below into the same profile's `config.yaml`.
+Use **`acp`** if the parent should discover models and choose a reasoning effort per task. Use **`model_map`** if you want to define a menu of named routes alongside your other Hermes models. Both use the same ACP sessions, tools, permission policy, live activity and agent-dependent steering and resume.
+
+| | Included `acp` backend | [Nous Research Advanced Delegation](#advanced-delegation) (`model_map`) |
+|---|---|---|
+| Who defines the choices? | You configure trusted commands; the parent can query each enabled client. | You configure commands **and** every named option and its description. |
+| Same Codex task | `"option": "codex/gpt-6.3-astra@max"` | `"option": "deep"`, with `model: codex/gpt-6.3-astra@max` in YAML |
+| `acp_discover` | Registered only if at least one client allows dynamic selection | Not registered |
+| No `option` | Classic delegation settings, otherwise the parent | `model_map.default` if set, otherwise the parent |
+
+Select **one** `delegation.backend` per profile. After changing backends, commands or routes, restart the delegating process and start a fresh chat (`/new`): an existing chat can keep its earlier tool schema. Merge the YAML examples into existing sections rather than adding duplicate keys.
+
+### Discover models and reasoning efforts (`acp` only)
+
+Set `delegation.backend: acp` and enable the `delegation` toolset. With no `routes` block, every configured alias is dynamic. With explicit routes, only entries such as `codex: codex/default` enable discovery and dynamic selection for that client. A fixed menu, the `default` backend and `model_map` do not register the tool.
+
+Call `acp_discover` with `{"client":"codex"}` to inspect just that configured client. The tool reports the initial `default`, `capabilities.steer` and `capabilities.resume`, and `models` grouped by identical `efforts`. Each group contains `ids` and the exact effort values those IDs offer. `[]` means no selectable effort; `null` means unknown. Steering support is not a guarantee that a particular turn is accepting corrections: check `list` first.
+
+Discovery opens a temporary local ACP session **without sending a prompt**. It selects models in turn because ACP can change the available `thought_level` values with the model. This can start the agent's own MCPs and change agent-side state. To skip launching it for discovery, set `models: ["my-model"]` alongside `command`, or `models: []` for default only. Static lists are hints, not access policies; capabilities and efforts remain unknown. Building tool schemas never starts agents.
+
+Routes use `client/model@reasoning`. Omit `@reasoning` to leave effort to the agent. Use `client/default` to keep its initial model. Only the first slash separates the alias, so IDs may include `/` or `:`. Exact model IDs take precedence over splitting the last `@`. The plugin selects the model first, then checks the effort against the updated ACP options. Unknown or unconfirmed selections fail before sending the task.
+
+For example, if `gpt-6.3-astra` and `max` appear in the **same group**, pass this to `delegate_task`:
+
+```json
+{"tasks":[{"option":"codex/gpt-6.3-astra@max","goal":"Review the diff. Do not edit files."}]}
+```
 
 ## Native and ACP tasks together
 
-Use `backend: acp` for per-task selection **without Advanced Delegation**. Keep your existing `delegation.provider`, `model` and fallback settings for normal Hermes children. Add the external options you want to expose:
+Use `backend: acp` for per-task selection **without Advanced Delegation**. Keep your existing `delegation.provider`, `model` and fallback settings for normal Hermes children. With no `routes` block, all configured clients are selectable. To limit the routes available to `delegate_task`, list them explicitly:
 
 ```yaml
 delegation:
@@ -87,7 +110,8 @@ A single `delegate_task` call can mix both kinds of child:
 ```
 
 - **No `option`:** follow Hermes' default routing (configured delegation route, otherwise the parent). The plugin does not intercept native model calls or native steering.
-- **Named `option`:** use that exact configured `alias/model`. Unknown options are rejected, not redirected. ACP routes disable inherited fallbacks: a failed turn may already have changed files.
+- **Dynamic `option`:** `codex: codex/default` allows `codex`, `codex/default@high`, `codex/gpt-6.3-astra` or `codex/gpt-6.3-astra@max` if advertised. Ask `acp_discover` before choosing an unfamiliar model or effort.
+- **Named `option`:** `quick-review` selects exactly `claude/haiku` and does not enable `claude/other-model`. Named routes take precedence. Unknown options are rejected, not redirected. ACP routes disable inherited fallbacks: a failed turn may already have changed files.
 - Enabling the plugin alone does not switch your active backend. Select one backend per session. Switching back to `default` with your ordinary provider settings restores the standard tool schema.
 
 ## Classic delegation and review
@@ -121,30 +145,65 @@ The `api_mode` and non-HTTP `base_url` identify the local route. Copy both exact
 
 ## Advanced Delegation
 
-Already using [Advanced Delegation](https://github.com/NousResearch/hermes-official-plugins/tree/main/advanced-delegation)? Keep both plugins enabled and select `model_map` **instead of** `acp`. Advanced Delegation owns the option names, descriptions and routing. ACP Delegation executes only the local ACP routes. You do not need to duplicate these entries in `backends.acp.routes`.
+With [Nous Research's official Advanced Delegation](https://github.com/NousResearch/hermes-official-plugins/tree/main/advanced-delegation), **you define the routes; the parent chooses a name**. Advanced Delegation supplies the `option` enum. ACP Delegation supplies the transport for those entries that use `api_mode: acp_delegation`. It does not register `acp_discover` or add options to `model_map`.
+
+1. Install [ACP Delegation](#install) and the official plugin in the same profile:
 
 ```sh
 hermes plugins install advanced-delegation --enable
 ```
 
-Merge the following option into your existing list. Keep any normal Hermes model options alongside it:
+2. Sign in to the external agents first. Merge this example into `config.yaml`, preserving your other enabled plugins and any existing native options. Use IDs supported by your own adapters and account. If unsure, start with `codex/default` or `claude/default` without an effort. You can also check the adapter's model menu or use `acp_discover` **before** switching away from `acp`.
 
 ```yaml
+plugins:
+  isolation: in_process
+  enabled: [acp-delegation, advanced-delegation]
+  entries:
+    acp-delegation:
+      settings:
+        agents:
+          codex:
+            command: [npx, -y, "@agentclientprotocol/codex-acp@2.15.0"]
+            yolo: false
+          claude:
+            command: [npx, -y, "@agentclientprotocol/claude-agent-acp@0.117.1"]
+            yolo: false
+
 delegation:
   backend: model_map
   backends:
     model_map:
       options:
-        - name: pup
-          description: Delegate a coding task to Code Puppy with its own tools.
-          model: pup/default
+        - name: deep
+          description: Review complex changes with Codex at maximum reasoning effort.
+          model: codex/gpt-6.3-astra@max
+          api_mode: acp_delegation
+          base_url: acp-delegation://local/v1
+          api_key: unused-local-acp
+          fallback_providers: []
+        - name: quick
+          description: Check a small diff with Claude Haiku.
+          model: claude/haiku
           api_mode: acp_delegation
           base_url: acp-delegation://local/v1
           api_key: unused-local-acp
           fallback_providers: []
 ```
 
-The same mixed example works here. Unlike the `acp` backend, `model_map` uses its own `default` option when set, otherwise the parent's route. It does **not** apply the classic `delegation.provider` or `delegation.model` pins. To retain a specific native default, define that regular Hermes option and set `delegation.backends.model_map.default` to its name. Keep `fallback_providers: []` on every ACP option.
+3. Restart the delegating process and open a new chat. Ask Hermes to use **deep**. The equivalent `delegate_task` call is:
+
+```json
+{"tasks":[{"option":"deep","goal":"Review the diff. Do not edit files."}]}
+```
+
+`deep` → `codex/gpt-6.3-astra@max` → launch the `codex` command, select `gpt-6.3-astra`, then set `max` before sending the brief. `quick` → `claude/haiku` leaves effort to Claude. Neither `codex` nor the raw route is an option name in this example.
+
+- For a second effort on the same model, add another named entry with a different `model` suffix. The suffix belongs in **`model`**, not `name`, `command` or Hermes' `reasoning_effort`. Reuse the same agent command. Do not duplicate the options in `backends.acp.routes`.
+- Keep `api_mode`, `base_url` and the placeholder `api_key` exactly as shown. Do not add a `provider` to an ACP option. The URL selects local stdio, not HTTP. Keep `fallback_providers: []` to avoid repeating a task that may have already changed files.
+- With no `option`, `model_map` uses its own `default` if set, otherwise the parent's route. Unlike `acp`, it ignores classic `delegation.provider` and `delegation.model` pins. To keep a specific native default, add a normal Hermes option and set `delegation.backends.model_map.default` to its name.
+
+**Quick check:** in this example `delegate_task` should offer `deep` and `quick` only. If you still see dynamic client routes, check `delegation.backend` and start a new session. If a selection fails, verify the exact model and effort in the agent's ACP mode; a model offered in an interactive CLI may not be available over ACP.
 
 ## Control and trust boundaries
 
@@ -180,7 +239,7 @@ After a successful turn, `acp-delegation` saves the ACP session ID, original mod
 
 Only one process can claim a saved revision. If another process advanced the session, the plugin discards the stale copy and resumes the latest one. An unreadable or invalidated record blocks continuation. A session that could never be saved can still continue in its original live process.
 
-`continue` must target the original child, and Hermes must still authorize and reconstruct it. If the old process is gone, the plugin resumes the same ACP ID with `mcpServers: []`, reselects the original model if necessary and confirms it before sending **only the new message**. The plugin also tracks `config_option_update` on live sessions and restores the original model before the next prompt if it changed. This includes the initial model reported for `/default`. If the original ID is unavailable, the plugin stops before sending the follow-up. It never guesses an equivalent ID, creates a replacement session or replays the task.
+`continue` must target the original child, and Hermes must still authorize and reconstruct it. If the old process is gone, the plugin resumes the same ACP ID with `mcpServers: []` and sends **only the new message**. On both live and resumed sessions it rechecks the original model (including the initial model for `/default`) and any explicit `@reasoning` before the next prompt. It tracks `config_option_update` and restores changed selections or fails before sending the follow-up. It never guesses an equivalent ID, creates a replacement session or replays the task.
 
 In earlier live tests of the ACP client, Antigravity, OpenCode, Codex and Claude resumed with explicitly selected models. Claude's `/default` reported `fable[1m]` at launch but offered only `fable` for that selection on resume. Use a stable explicit ID such as `claude/haiku` if available. Code Puppy did not advertise resume: continue while the process is live. After a stopped or failed prompt, inspect any side effects before starting another delegation.
 
@@ -218,7 +277,7 @@ python smoke.py                                      # Included backend, local A
 python smoke.py ~/.hermes/plugins/advanced-delegation # Optional model_map check, same peer
 ```
 
-These checks need no commercial inference. They cover permission policy, plan snapshots, model pinning, session revisions, mixed routing, concurrent steering with identical remote session IDs, timeout without replay, Kiro queueing, Antigravity late output, rejection of non-v1 agents, refused options and failed prompts without replay. An interrupted turn and a deliberately refused task produce expected error log lines in the smoke check.
+These checks need no commercial inference. Validation can warn that the declared `acp_discover` tool was not registered when the probe has no dynamic `acp` client. The smoke checks verify actual registration under `acp` and absence under `model_map`. They also cover per-model effort discovery, model and effort pinning, permission policy, plan snapshots, session revisions, mixed routing, concurrent steering with identical remote session IDs, timeout without replay, Kiro queueing, Antigravity late output, rejection of non-v1 agents, refused options and failed prompts without replay. An interrupted turn and a deliberately refused task produce expected error log lines in the smoke check.
 
 ### Live smoke check
 

@@ -15,6 +15,8 @@ from acp import schema
 
 
 class Peer:
+    effort = "low"
+
     def on_connect(self, conn):
         self.conn = conn
 
@@ -37,7 +39,7 @@ class Peer:
         )
 
     def options(self):
-        return [
+        options = [
             schema.SessionConfigOptionSelect(
                 id="model",
                 category="model",
@@ -47,6 +49,18 @@ class Peer:
                 options=[schema.SessionConfigSelectOption(name=m, value=m) for m in ("m1", "m2")],
             )
         ]
+        if self.model == "m1":
+            options.append(
+                schema.SessionConfigOptionSelect(
+                    id="thinking",
+                    category="thought_level",
+                    type="select",
+                    name="Effort",
+                    current_value=self.effort,
+                    options=[schema.SessionConfigSelectOption(name=e, value=e) for e in ("low", "max")],
+                )
+            )
+        return options
 
     async def new_session(self, **kw):
         self.model, self.value = "m1", "empty"
@@ -58,8 +72,11 @@ class Peer:
         return schema.ResumeSessionResponse(config_options=self.options())
 
     async def set_config_option(self, config_id, value, **kw):
-        assert config_id == "model"
-        self.model = value
+        if config_id == "model":
+            self.model, self.effort = value, "low"
+        else:
+            assert config_id == "thinking" and self.model == "m1" and value in ("low", "max")
+            self.effort = value
         return schema.SetSessionConfigOptionResponse(config_options=self.options())
 
     async def close_session(self, **kw):
@@ -109,8 +126,13 @@ class Peer:
             return schema.PromptResponse(stop_reason="cancelled")
         elif text == "fail":
             return schema.PromptResponse(stop_reason="refusal")
-        elif text == "switch":
-            self.model = "m2"
+        elif text == "effort":
+            self.value = self.effort
+            Path("value").write_text(self.value)
+        elif text in ("switch", "reset"):
+            if text == "switch":
+                self.model = "m2"
+            self.effort = "low"
             update = schema.ConfigOptionUpdate(
                 session_update="config_option_update", config_options=self.options()
             )
@@ -155,6 +177,14 @@ async def check_steering(home):
             if not mode:
                 assert session.steering is None
                 assert (await session.steer(None, "ignored"))["status"] == "unsupported"
+                try:
+                    await session.write_text_file(
+                        content="unexpected", path=str(home / "unused"), session_id="test"
+                    )
+                except acp.RequestError as exc:
+                    assert exc.code == -32601
+                else:
+                    raise AssertionError("Unadvertised client write was acknowledged")
                 continue
             job = asyncio.create_task(session.prompt("wait for correction", yolo=False))
             await asyncio.sleep(0)
@@ -194,9 +224,11 @@ async def check_steering(home):
 
 
 async def check(home):
+    from agent.delegation_provider import DelegationRouteError
+    from agent.subagent_lifecycle import bind_subagent_parent
     from hermes_cli.plugins_state import PluginState
 
-    from plugin import Bridge, BridgeError, claim_session
+    from plugin import Bridge, BridgeError, claim_session, split_selection
 
     agent = {"command": [sys.executable, str(Path(__file__).resolve()), "peer"]}
     settings = {"agents": {"test": agent}}
@@ -204,10 +236,34 @@ async def check(home):
     (home / "config.yaml").write_text(json.dumps(config))
     await check_steering(home)
     a, b = Bridge(), Bridge()
+    assert not a.discovery_clients()
+    assert split_selection("org/m@v", ["org/m@v"]) == ("org/m@v", None)
+    assert split_selection("org/m@v@max", ["org/m@v"]) == ("org/m@v", "max")
+    routes = {"deep": "test/m1@max"}
+    cfg = {"backend": "acp", "backends": {"acp": {"routes": routes}}}
+    (home / "config.yaml").write_text(json.dumps({**config, "delegation": cfg}))
+    assert not a.discovery_clients() and a.task_parameters(cfg)["option"]["enum"] == ["deep"]
+    assert a.route_task({"option": "deep"}, cfg)["model"] == "test/m1@max"
+    try:
+        a.route_task({"option": "test/m2"}, cfg)
+    except DelegationRouteError:
+        pass
+    else:
+        raise AssertionError("A named route exposed other models")
+    routes.clear()
+    assert not a.task_parameters(cfg)
+    (home / "config.yaml").write_text(json.dumps({**config, "delegation": {"backend": "acp"}}))
+    a.agents["test"]["models"] = ["org/m@v"]
+    args = {"client": "test"}
+    with bind_subagent_parent(SimpleNamespace(_delegation_backend="model_map")):
+        assert "error" in json.loads(a.discover(args))
+    assert "error" in json.loads(a.discover({**args, "command": []}))
+    assert json.loads(a.discover(args))["models"] == [{"ids": ["org/m@v"], "efforts": None}]
+    assert a.loop is None
+    print("PASS named routes, session backend, static discovery and literal model IDs")
     state = PluginState("acp-delegation")
 
-    async def turn(bridge, message, first=False, key="child"):
-        route = "test/m1"
+    async def turn(bridge, message, first=False, key="child", route="test/m1"):
         args = ("task", route, str(home), message, first, "owner", state)
         answer, _ = await bridge.run(
             SimpleNamespace(is_interrupted=False, tool_progress_callback=None), key, route, args
@@ -225,6 +281,20 @@ async def check(home):
         assert list(pool.map(claim, range(2))).count("one") == 1
 
     try:
+        for invalid in ("test/m2@max", "test/m1@invalid", "test/missing@low"):
+            try:
+                await turn(a, "forbidden", True, "invalid", invalid)
+            except ValueError as exc:
+                assert "unavailable" in str(exc) or "not advertised" in str(exc)
+            else:
+                raise AssertionError("Unsupported model or effort silently accepted")
+            assert not (home / "value").exists()
+        pin = {"key": "pin", "route": "test/default@max"}
+        assert await turn(a, "effort", True, **pin) == "m1:max"
+        await turn(a, "reset", **pin)
+        assert await turn(a, "effort", **pin) == "m1:max"
+        assert await turn(b, "effort", **pin) == "m1:max"
+        print("PASS unsupported selections blocked before prompt; live and resumed effort pinned")
         assert await turn(a, "alpha", True) == "m1:alpha"
         assert await turn(a, "switch") == "m2:alpha"
         assert await turn(a, "recall") == "m1:alpha"

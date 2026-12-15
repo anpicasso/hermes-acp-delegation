@@ -14,14 +14,24 @@ from agent.redact import redact_sensitive_text
 log = logging.getLogger(__name__)
 
 
-def model_option(options):
-    return next(
-        (o for o in options or () if o.type == "select" and (o.category == "model" or o.id == "model")), None
-    )
+def selector(options, category):
+    return next((o for o in options or () if o.type == "select" and (o.category or o.id) == category), None)
 
 
 def choices(option):
+    if not option:
+        return []
     return [item.value for group in option.options for item in getattr(group, "options", [group])]
+
+
+def split_selection(value, known_models):
+    # Prefer exact IDs (including literal @) and preserve provider/model paths.
+    if "@" not in value or value in known_models:
+        return value, None
+    model, _, effort = value.rpartition("@")
+    if not model.strip() or not effort.strip():
+        raise ValueError("Expected model@reasoning with a nonempty model and effort")
+    return model, effort
 
 
 def steering_mode(hello, command):
@@ -40,9 +50,9 @@ def steering_mode(hello, command):
         info
         and info.name == "Antigravity ACP Server"
         and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", info.version)
+        and tuple(map(int, info.version.split("."))) >= (1, 5, 0)
     ):
-        if tuple(map(int, info.version.split("."))) >= (1, 5, 0):
-            return "antigravity"
+        return "antigravity"
     return None
 
 
@@ -96,16 +106,31 @@ def tool_preview(call, kind, cwd):
 class Session(acp.Client):
     def __init__(self):
         self.stack = AsyncExitStack()
+        self.identity = None
         self.sid = self.child = self.running = self.timer = self.cwd = None
         self.steering = self.prompt_task = self.extra = None
         self.text = []
-        self.model = self.option = self.plan = self.checkpoint = None
+        self.model = self.effort = self.options = self.plan = self.checkpoint = None
         self.tool_kinds = {}
         self.active_tools = {}
         self.activity = (None, None)
         self.can_resume = self.can_close = self.in_prompt = False
         self.auto_approve = False
         self.denied = False
+
+    # The SDK's protocol stubs return None, which can look like a successful write.
+    async def _unsupported(self, *args, **kwargs):
+        raise acp.RequestError.method_not_found("Unsupported ACP client operation")
+
+    read_text_file = write_text_file = ext_method = _unsupported
+    create_terminal = terminal_output = release_terminal = _unsupported
+    wait_for_terminal_exit = kill_terminal = _unsupported
+
+    def on_connect(self, conn):
+        self.conn = conn
+
+    async def ext_notification(self, method, params):
+        pass
 
     async def request(self, call):
         # The SDK stops reading on EOF but may leave an outstanding request unresolved.
@@ -121,7 +146,7 @@ class Session(acp.Client):
             reply.cancel()
             await asyncio.gather(reply, exited, return_exceptions=True)
 
-    async def open(self, command, cwd, model="default", *, resume_id=None):
+    async def open(self, command, cwd, selection="default", *, resume_id=None, resume_model=None):
         self.cwd = cwd
         # SDK inherits a small OS allowlist, not the parent's API keys or Hermes environment.
         env = {
@@ -167,36 +192,78 @@ class Session(acp.Client):
                 self.conn.resume_session(cwd=cwd, session_id=resume_id, mcp_servers=[])
             )
             self.sid = resume_id
-        self.option = model_option(session.config_options)
-        available = choices(self.option) if self.option else []
+        self.options = session.config_options
+        option = selector(self.options, "model")
+        available = choices(option)
+        model, self.effort = split_selection(selection, [resume_model] if resume_id else available)
         # A resumed agent can silently reset its model, even on a /default route.
-        if model != "default" or resume_id is not None:
-            if model not in available:
-                if resume_id is not None:
-                    raise ValueError(
-                        "Original model unavailable on resume; no prompt sent. Start a new delegation."
-                    )
-                raise ValueError("Model not advertised by this session; use an exact ID or /default")
+        if resume_id is not None:
+            if resume_model not in available:
+                raise ValueError(
+                    "Original model unavailable on resume; no prompt sent. Start a new delegation."
+                )
+            self.model = resume_model
+        elif model == "default":
+            self.model = option.current_value if option else None
+        elif model in available:
             self.model = model
-            await self.ensure_model()
-        elif self.option:
-            self.model = self.option.current_value
+        else:
+            raise ValueError("Model not advertised by this session; use an exact ID or /default")
+        await self.ensure_selection()
         return available
 
-    async def ensure_model(self):
-        if not self.model or (self.option and self.option.current_value == self.model):
+    async def select(self, category, value):
+        previous = self.options
+        option = selector(previous, category)
+        if value is None:
             return
-        if not self.option or self.model not in choices(self.option):
-            raise ValueError("Original ACP model unavailable; no prompt sent")
-        previous = self.option
+        if option and option.current_value == value and (category == "model" or value in choices(option)):
+            return
+        if not self.sid or not option or value not in choices(option):
+            raise ValueError(f"ACP {category} unavailable for this route. No prompt sent")
         response = await self.request(
-            self.conn.set_config_option(config_id=previous.id, session_id=self.sid, value=self.model)
+            self.conn.set_config_option(config_id=option.id, session_id=self.sid, value=value)
         )
-        confirmed = model_option(response.config_options)
-        if self.option is previous:
-            self.option = confirmed
-        if not all(o is not None and o.current_value == self.model for o in (confirmed, self.option)):
-            raise ValueError("ACP did not confirm the requested model")
+        if self.options is previous:
+            self.options = response.config_options
+        for options in (response.config_options, self.options):
+            confirmed = selector(options, category)
+            if not confirmed or confirmed.current_value != value:
+                raise ValueError(f"ACP did not confirm the requested {category}")
+
+    async def ensure_selection(self):
+        # The model determines the available thought levels. Never silently downgrade a pin.
+        await self.select("model", self.model)
+        await self.select("thought_level", self.effort)
+        option = selector(self.options, "model")
+        if self.model and (not option or option.current_value != self.model):
+            raise ValueError("ACP model changed during selection; no prompt sent")
+
+    async def discover(self, command, cwd):
+        models = await self.open(command, cwd)
+        level = selector(self.options, "thought_level")
+        default = self.model or "default"
+        if level and level.current_value:
+            default += "@" + level.current_value
+        groups = {}
+        # ACP v1 returns a fresh set of options after each model change, not a global matrix.
+        for model in dict.fromkeys(models or ["default"]):
+            try:
+                await self.select("model", self.model if model == "default" else model)
+                efforts = tuple(choices(selector(self.options, "thought_level")))
+            except (acp.RequestError, ValueError):
+                efforts = None  # Advertised, but not confirmed for this session.
+            groups.setdefault(efforts, []).append(model)
+        # Some clients remember the last selection across sessions.
+        with suppress(acp.RequestError, ValueError):
+            await self.select("model", self.model)
+            if level and level.current_value:
+                await self.select("thought_level", level.current_value)
+        return {
+            "default": default,
+            "capabilities": {"steer": self.steering is not None, "resume": self.can_resume},
+            "models": [{"ids": ids, "efforts": efforts} for efforts, ids in groups.items()],
+        }
 
     def tool_kind(self, call):
         # Permission requests may contain only the ID of a previously announced call.
@@ -255,8 +322,9 @@ class Session(acp.Client):
             return
         kind = update.session_update
         if kind == "config_option_update":
-            self.option = model_option(update.config_options)
-            if self.model and (not self.option or self.option.current_value != self.model):
+            self.options = update.config_options
+            option = selector(self.options, "model")
+            if self.model and (not option or option.current_value != self.model):
                 self.emit("subagent.text", preview=" [ACP model changed; will recheck before next prompt] ")
             return
         if not self.in_prompt:
@@ -308,7 +376,7 @@ class Session(acp.Client):
         if self.steering == "antigravity":
             # ponytail: one correction per prompt. The reply can outlive the original request.
             async def send_if_active():
-                if target.done() or not self.steering:
+                if target.done() or not self.steering or not self.sid:
                     return None
                 return await self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(message)])
 
@@ -366,7 +434,7 @@ class Session(acp.Client):
     async def prompt(self, text, *, yolo):
         if not self.sid:
             raise ValueError("Missing ACP session")
-        await self.ensure_model()
+        await self.ensure_selection()
         self.text.clear()
         self.denied = False
         self.in_prompt = True

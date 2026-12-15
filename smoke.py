@@ -26,7 +26,7 @@ if routes:
     config = yaml.safe_load(Path(sys.argv[2]).read_text())
     agents = config["plugins"]["entries"]["acp-delegation"]["settings"]["agents"]
 else:
-    routes = ["test/m1"]
+    routes = ["test/m1@max"]
     agents = {
         "test": {"command": [sys.executable, "-B", str(root / "test_sessions.py"), "peer", "extension"]}
     }
@@ -38,7 +38,7 @@ if advanced:
     sources["advanced-delegation"] = Path(sys.argv[1])
 for name, source in sources.items():
     shutil.copytree(source, home / "plugins" / name, ignore=shutil.ignore_patterns(".git", "__pycache__"))
-options = [
+options: list[dict[str, Any]] = [
     {
         "name": model.split("/", 1)[0],
         "description": "Read a test fixture",
@@ -63,10 +63,7 @@ selected = {o["name"]: agents[o["name"]] for o in options}
                 "backend": "model_map" if advanced else "acp",
                 "gateway_mode": "inline",
                 "max_iterations": 2,
-                "backends": {
-                    "model_map": {"options": options},
-                    "acp": {"routes": {o["name"]: o["model"] for o in options}},
-                },
+                "backends": {"model_map": {"options": options}} if advanced else {},
             },
         }
     )
@@ -102,16 +99,14 @@ from persistence.conversation.sessions import NewSession, SessionId
 from persistence_assembly import open_persistence, profile_scope
 from providers import get_provider_profile
 from run_agent import AIAgent
+from tools.registry import registry
 
 manager = get_plugin_manager()
 manager.discover_and_load()
 assert get_provider_profile("acp-delegation") is None
 bridge: Any = get_active_provider({"backend": "acp"})
 assert bridge, [p for p in manager.list_plugins() if p.get("name", "").startswith("acp-")]
-models = bridge.fetch_models(timeout=45) or []
-for model in routes:
-    print(model, "advertised:", model in models, flush=True)
-    assert model in models
+
 sid = SessionId("acp-check")
 db = open_persistence(profile_scope())
 db.sessions.create(NewSession(session_id=sid, source="cli"))
@@ -134,9 +129,49 @@ parent: Any = AIAgent(
 
 tool = next(t["function"] for t in parent.tools if t["function"]["name"] == "delegate_task")
 task = tool["parameters"]["properties"]["tasks"]["items"]
-assert set(task["properties"]["option"]["enum"]) == set(selected), task
+option_schema = task["properties"]["option"]
+if advanced:
+    assert set(option_schema["enum"]) == set(selected), task
+else:
+    assert "enum" not in option_schema and "acp_discover" in option_schema["description"]
 assert "option" not in task.get("required", []), task
-print("PASS model-visible delegate_task schema with optional routes")
+
+
+def invoke(name, args):
+    return json.loads(parent._invoke_tool(name, args, parent.session_id, tool_call_id=secrets.token_hex(6)))
+
+
+def check_discovery(route):
+    alias, _, selection = route.partition("/")
+    args = {"client": alias}
+    if "acp_discover" in parent.valid_tool_names:
+        data = invoke("acp_discover", args)
+    else:
+        data = invoke("tool_call", {"calls": [{"name": "acp_discover", "arguments": args}]})
+    assert data.get("client") == alias and "error" not in data, data
+    if len(sys.argv) < 3:
+        assert data["default"] == "m1@low" and data["capabilities"] == {"steer": True, "resume": True}
+        assert data["models"] == [{"ids": ["m1"], "efforts": ["low", "max"]}, {"ids": ["m2"], "efforts": []}]
+    if selection != "default":
+        assert any(
+            selection == model or selection in (f"{model}@{e}" for e in group["efforts"] or [])
+            for group in data["models"]
+            for model in group["ids"] + ["default"]
+        ), route
+    print(route, "PASS acp_discover", data["capabilities"], flush=True)
+
+
+visible = {t["function"]["name"]: t["function"] for t in parent.tools}
+if advanced:
+    assert registry.get_entry("acp_discover") is None and "acp_discover" not in visible
+    assert "error" in json.loads(bridge.discover({"client": options[0]["name"]}))
+else:
+    if "acp_discover" not in visible:  # Hermes can defer plugin tools.
+        visible = invoke("tool_describe", {"names": ["acp_discover"]})["tools"]
+    assert set(visible["acp_discover"]["parameters"]["properties"]["client"]["enum"]) == set(selected)
+    for route in routes:
+        check_discovery(route)
+print("PASS delegation schema and backend-specific discovery registration")
 
 cfg = yaml.safe_load((home / "config.yaml").read_text())["delegation"]
 cfg["model"] = "gpt-5-mini"
@@ -148,7 +183,7 @@ if not advanced:
 resolved, err = resolve_task_routes(
     [
         {"goal": "native"},
-        {"option": options[0]["name"], "goal": "external"},
+        {"option": options[0]["name"] if advanced else routes[0], "goal": "external"},
         {"option": "<unknown>", "goal": "refused"},
     ],
     cfg,
@@ -206,6 +241,8 @@ def check(alias):
 
 
 def exercise(alias, sent, started, cancelled, caps):
+    route = next(o["model"] for o in options if o["name"] == alias)
+    choice = alias if advanced else route
     token = secrets.token_hex(8)
     path = cwd / (alias + ".txt")
     path.write_text(token)
@@ -227,7 +264,7 @@ def exercise(alias, sent, started, cancelled, caps):
 
     with ThreadPoolExecutor(1) as pool:
         with patch.object(_ChildRun, "seed_workspace", pause):
-            job = pool.submit(run, tasks=[{"option": alias, "goal": goal}])
+            job = pool.submit(run, tasks=[{"option": choice, "goal": goal}])
             try:
                 assert ready.wait(15) and not started.is_set()
                 check_steer(control("list")["subagents"][0])
@@ -307,8 +344,18 @@ def exercise(alias, sent, started, cancelled, caps):
     key, live = next((k, s) for k, s in bridge.sessions.items() if s.sid == session)
     assert caps and live.can_resume == (caps[0].get("resume") is not None)
     assert live.can_close == (caps[0].get("close") is not None)
-    route = next(o["model"] for o in options if o["name"] == alias)
-    assert isinstance(route, str) and route.partition("/")[2] in ("default", live.model)
+    suffix = f"@{live.effort}" if live.effort else ""
+    assert route.partition("/")[2] in ("default" + suffix, str(live.model) + suffix)
+    if live.effort:
+        assert any(
+            (o.category or o.id) == "thought_level" and o.current_value == live.effort for o in live.options
+        )
+        print(route, "PASS effort confirmed by ACP", flush=True)
+    if len(sys.argv) < 3:
+        assert (
+            "session/set_config_option",
+            {"sessionId": session, "configId": "thinking", "value": "max"},
+        ) in sent
     expected_prompts = 3
     if live.can_resume and live.model:
 
@@ -326,6 +373,7 @@ def exercise(alias, sent, started, cancelled, caps):
         assert entry["status"] == "completed" and token in entry["summary"], str(entry)[:650]
         assert ("session/resume", {"sessionId": session, "cwd": str(cwd), "mcpServers": []}) in sent
         assert bridge.sessions[key].model == live.model
+        assert bridge.sessions[key].effort == live.effort
         assert sent[-1] == (
             "session/prompt",
             {"sessionId": session, "prompt": [{"type": "text", "text": followup}]},

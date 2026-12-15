@@ -15,6 +15,7 @@ from functools import partial
 from weakref import WeakKeyDictionary, WeakValueDictionary, ref
 
 import acp
+from agent.delegation_backends import pinned_backend
 from agent.delegation_provider import DelegationProvider, DelegationRouteError
 from agent.redact import redact_sensitive_text
 from agent.runtime_cwd import resolve_agent_cwd
@@ -26,7 +27,7 @@ from hermes_cli.plugin_session import in_delegated_child
 from openai.types.chat import ChatCompletion
 from persistence_assembly import open_persistence, profile_scope
 
-from .session import Session
+from .session import Session, split_selection
 
 ENDPOINT = "acp-delegation://local/v1"
 log = logging.getLogger(__name__)
@@ -61,15 +62,15 @@ def configured_agents():
     return {alias: {"yolo": False, **spec} for alias, spec in data.items()}
 
 
-async def discover(alias, spec, timeout):
-    if "models" in spec:
-        return spec["models"]
+def local_terminal():
+    backend = (load_config_readonly().get("terminal") or {}).get("backend") or "local"
+    return str(backend).strip().lower() in ("", "local")
+
+
+async def discover(command, cwd):
     session = Session()
     try:
-        return await asyncio.wait_for(session.open(spec["command"], os.getcwd()), timeout)
-    except Exception as exc:  # noqa: BLE001 - a broken launcher must not hide other agents
-        log.warning("ACP discovery for %s failed (%s); keeping /default", alias, type(exc).__name__)
-        return []
+        return await asyncio.wait_for(session.discover(command, cwd), 60)
     finally:
         await session.close()
 
@@ -92,7 +93,8 @@ def claim_session(state, identity, selected):
             isinstance(saved.get(k), str) and saved[k].strip() for k in ("sid", "model")
         ):
             raise BridgeError("No matching resumable ACP session; start a new delegation")
-        if selected != "default" and selected != saved["model"]:
+        model, _ = split_selection(selected, [saved["model"]])
+        if model not in ("default", saved["model"]):
             raise BridgeError("Saved ACP model does not match this route")
         state.set(identity, None)  # No replay after a failed or interrupted continuation.
         return saved
@@ -156,32 +158,54 @@ class Bridge(DelegationProvider):
         self.sessions = {}
         self.closing = {}
 
+    def routes(self, config):
+        settings = self.settings(config)
+        if "routes" not in settings:
+            return {alias: f"{alias}/default" for alias in self.agents}
+        routes = settings["routes"]
+        return routes if isinstance(routes, dict) else {}
+
+    def dynamic_clients(self, routes):
+        return sorted(alias for alias in self.agents if routes.get(alias) == f"{alias}/default")
+
+    def discovery_clients(self):
+        cfg = load_config_readonly().get("delegation") or {}
+        if str(cfg.get("backend", "")).strip().lower() != self.name:
+            return []
+        return self.dynamic_clients(self.routes(cfg))
+
     def task_parameters(self, config):
-        routes = self.settings(config).get("routes", {})
-        if not isinstance(routes, dict):
-            return {}
-        names = [k for k in routes if isinstance(k, str) and k.strip()]
+        routes = self.routes(config)
+        names = [k for k, v in routes.items() if isinstance(k, str) and k.strip() and self.valid_route(v)]
         if not names:
             return {}
-        return {
-            "option": {
-                "type": "string",
-                "enum": names,
-                "description": "External ACP agent (own tools and permissions). Omit for native Hermes.",
-            }
-        }
+        clients = self.dynamic_clients(routes)
+        description = (
+            f"Omit for native Hermes. External ACP routes (own tools and permissions): {', '.join(names)}"
+        )
+        if not clients:
+            return {"option": {"type": "string", "enum": names, "description": description}}
+        description += (
+            f". For {', '.join(clients)}, also accept client/model or client/model@reasoning. "
+            "Use acp_discover(client) for exact model IDs and reasoning efforts; do not guess."
+        )
+        return {"option": {"type": "string", "description": description}}
 
     def route_task(self, task, config):
         label = task.get("option")
         if label is None:
             # Match the bundled default without importing Hermes' private backend registry.
             return {k: v for k, v in config.items() if k != "service_tier"}
-        routes = self.settings(config).get("routes", {})
-        if not isinstance(label, str) or not label.strip() or not isinstance(routes, dict):
-            raise DelegationRouteError("Expected a named ACP option from delegation.backends.acp.routes")
+        routes = self.routes(config)
+        if not isinstance(label, str) or not label.strip():
+            raise DelegationRouteError("Expected an ACP route name or client/model@reasoning")
         model = routes.get(label)
-        if not isinstance(model, str) or not self.valid_route(model):
-            raise DelegationRouteError("Invalid ACP option; expected a configured alias/model")
+        client = label.partition("/")[0]
+        # A named pin must not grant access to the rest of that client's catalog.
+        if label not in routes and client in self.dynamic_clients(routes):
+            model = label
+        if not self.valid_route(model):
+            raise DelegationRouteError("Invalid ACP option; use a configured route or client/model@reasoning")
         return {
             "label": label,
             "model": model,
@@ -192,15 +216,17 @@ class Bridge(DelegationProvider):
         }
 
     def valid_route(self, model):
+        if not isinstance(model, str):
+            return False
         alias, _, selected = model.partition("/")
         return (
-            alias in self.agents and bool(selected) and selected == selected.strip() and "\0" not in selected
+            alias in self.agents
+            and bool(selected)
+            and selected == selected.strip()
+            and selected.isprintable()
+            and not selected.startswith("@")
+            and not selected.endswith("@")
         )
-
-    def paths(self, lists):
-        for alias, models in zip(self.agents, lists):
-            for model in dict.fromkeys(["default", *models]):
-                yield f"{alias}/{model}"
 
     def submit(self, coroutine):
         async def tracked():
@@ -254,11 +280,29 @@ class Bridge(DelegationProvider):
             if self.thread.is_alive():
                 log.warning("ACP cleanup still running after 8 seconds")
 
-    def fetch_models(self, *, timeout=8.0):
-        async def fetch():
-            return await asyncio.gather(*(discover(k, s, timeout) for k, s in self.agents.items()))
-
-        return list(self.paths(self.submit(fetch()).result()))
+    def discover(self, args, **kwargs):
+        if pinned_backend(get_active_subagent_parent()) not in ("", self.name):
+            return json.dumps({"error": "This session is not using the acp delegation backend."})
+        client = args.get("client")
+        if set(args) != {"client"} or client not in self.discovery_clients():
+            return json.dumps({"error": "Specify exactly one configured ACP client."})
+        if in_delegated_child() or not local_terminal():
+            return json.dumps({"error": "ACP discovery requires a local parent session."})
+        spec = self.agents[client]
+        if "models" in spec:
+            result = {
+                "default": None,
+                "capabilities": {"steer": None, "resume": None},
+                "models": [{"ids": spec["models"] or ["default"], "efforts": None}],
+            }
+        else:
+            try:
+                result = self.submit(discover(spec["command"], str(resolve_agent_cwd()))).result()
+            except Exception as exc:  # noqa: BLE001 - never return launcher arguments or server output
+                result = {
+                    "error": f"ACP discovery failed ({type(exc).__name__}). Check the launcher and login."
+                }
+        return json.dumps({"client": client, **result}, ensure_ascii=False, separators=(",", ":"))
 
     def on_start(self, child_subagent_id, parent_session_id, **kwargs):
         pending = vars(DelegatedResponse.pending).pop("transport", None)
@@ -277,8 +321,7 @@ class Bridge(DelegationProvider):
         child = get_active_subagent_parent()
         if child is None or child.session_id != session_id or str(child.base_url).rstrip("/") != ENDPOINT:
             return
-        backend = (load_config_readonly().get("terminal") or {}).get("backend") or "local"
-        if str(backend).strip().lower() not in ("", "local"):
+        if not local_terminal():
             return
         # Only bind a real, locally owned child. A route string alone is not authorization.
         with open_persistence(profile_scope()) as db:
@@ -397,7 +440,7 @@ class Bridge(DelegationProvider):
         if session and (first or session.identity != identity or session.running):
             raise BridgeError("ACP session identity mismatch or concurrent turn")
         saved = None
-        resume_id = None
+
         if not first and (not session or session.checkpoint is not None):
             try:
                 saved = claim_session(state, identity, selected)
@@ -405,7 +448,7 @@ class Bridge(DelegationProvider):
                 raise
             except (OSError, RuntimeError, ValueError) as exc:
                 raise BridgeError("Cannot verify ACP continuation state; no prompt sent") from exc
-            resume_id, selected = saved["sid"], saved["model"]
+
         if session:
             session.timer.cancel()
             if session.proc.returncode is not None or session.checkpoint != saved:
@@ -423,7 +466,8 @@ class Bridge(DelegationProvider):
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
             if not session.sid:
-                await asyncio.wait_for(session.open(spec["command"], cwd, selected, resume_id=resume_id), 60)
+                resume = {"resume_id": saved["sid"], "resume_model": saved["model"]} if saved else {}
+                await asyncio.wait_for(session.open(spec["command"], cwd, selected, **resume), 60)
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
             with self.lock:
@@ -510,3 +554,27 @@ def register(ctx):
     ctx.register_middleware("tool_execution", bridge.controls)
     ctx.register_middleware("llm_execution", bridge.execute)
     register_transport(DelegatedResponse.api_mode, DelegatedResponse)
+
+    clients = bridge.discovery_clients()
+    if not clients:
+        return
+    ctx.register_tool(
+        name="acp_discover",
+        toolset="delegation",
+        schema={
+            "name": "acp_discover",
+            "description": (
+                "List one ACP client's model IDs grouped by reasoning efforts, default and steer/resume "
+                "support. Starts a temporary session without prompting unless models are static. "
+                "Null means unknown; [] means no effort selector. Use only routes allowed by delegate_task."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"client": {"type": "string", "enum": clients}},
+                "required": ["client"],
+                "additionalProperties": False,
+            },
+        },
+        handler=bridge.discover,
+        check_fn=lambda: bool(bridge.discovery_clients()),
+    )

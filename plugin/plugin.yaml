@@ -1,6 +1,6 @@
 name: acp-delegation
 kind: standalone
-version: 5.1.0
+version: 5.2.0
 requires_hermes: ">=1.0.4"
 python_dependencies: ["agent-client-protocol==0.9.0"]
 author: anpicasso
@@ -10,5 +10,6 @@ config_schema:
   agents:
     type: dict
     description: Trusted ACP aliases with command (argv), optional models and yolo (defaults to false).
+provides_tools: [acp_discover]
 provides_hooks: [subagent_start, pre_llm_call]
 provides_middleware: [tool_execution, llm_execution]
