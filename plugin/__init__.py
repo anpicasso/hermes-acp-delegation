@@ -418,7 +418,7 @@ class Bridge(DelegationProvider):
             session.identity = identity
             session.checkpoint = saved
         session.running = asyncio.current_task()
-        session.progress = child.tool_progress_callback
+        session.child = child
         try:
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
@@ -446,7 +446,7 @@ class Bridge(DelegationProvider):
             await self.drop(key)
             raise
         finally:
-            session.running = session.progress = None
+            session.running = session.child = None
 
     def control_target(self, key, session_id):
         with self.lock:
@@ -490,9 +490,11 @@ class Bridge(DelegationProvider):
         if action == "list":
             payload = json.loads(result)
             for row in payload.get("subagents", []):
-                owner, _, target = self.control_target(row["subagent_id"], session_id)
+                owner, session, target = self.control_target(row["subagent_id"], session_id)
                 if owner is not None:
                     row.update(accepting_steer=bool(row.get("accepting_steer") and target), protocol="acp/1")
+                if session is not None:
+                    row["current_tool"], row["tool_preview"] = session.activity
             return json.dumps(payload, ensure_ascii=False)
         return result
 

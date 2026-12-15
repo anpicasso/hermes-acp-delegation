@@ -4,10 +4,12 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 from contextlib import AsyncExitStack, suppress
 
 import acp
 from acp import schema
+from agent.redact import redact_sensitive_text
 
 log = logging.getLogger(__name__)
 
@@ -44,14 +46,63 @@ def steering_mode(hello, command):
     return None
 
 
+def tool_preview(call, kind, cwd):
+    # Only selected structured fields. Titles, patches, output and arbitrary arguments are not previews.
+    args = call.raw_input if isinstance(call.raw_input, dict) else {}
+    if kind == "execute":
+        command = args.get("command") or args.get("cmd") or args.get("CommandLine")
+        if isinstance(command, list):
+            if len(command) > 64 or not all(isinstance(s, str) and len(s) <= 4096 for s in command):
+                return None
+            if (
+                len(command) == 3
+                and os.path.basename(command[0]) in ("sh", "bash", "zsh")
+                and command[1] in ("-c", "-lc")
+            ):
+                command = command[2]
+            else:
+                command = shlex.join(command)
+        if not isinstance(command, str) or len(command) > 4096:
+            return None
+        # ponytail: show an executable, common subcommand and safe flags; omit arbitrary operands.
+        value = command.strip()
+        prefix = re.match(
+            r"[\w./-]+(?: (?:-m pytest|status|diff|log|show|add|commit|push|pull|checkout|reset|"
+            r"install|run|build|test|check|lint|format|update|publish|login))?"
+            r"(?: (?:-[qvfr]+|--short|--stat|--cached|--staged|--check|--dry-run|--force))*(?= |$)",
+            value,
+        )
+        if not prefix:
+            return None
+        value = prefix.group() + (" …" if prefix.end() < len(value) else "")
+    elif kind in ("read", "edit", "delete", "move", "search"):
+        path = args.get("path") or args.get("file_path") or args.get("filePath") or args.get("Path")
+        if call.locations:
+            path = call.locations[0].path
+        if not isinstance(path, str) or not path or len(path) > 4096:
+            return None
+        value = os.path.normpath(path.replace("\\", "/"))
+        if cwd and os.path.isabs(value) and value.startswith(os.path.join(cwd, "")):
+            value = os.path.relpath(value, cwd)
+        elif os.path.isabs(value) or value.startswith("../") or ":" in value:
+            value = os.path.basename(value)
+    else:
+        return None
+    if not value or not value.isprintable():
+        return None
+    return redact_sensitive_text(value, force=True)[:120]
+
+
 class Session(acp.Client):
     def __init__(self):
         self.stack = AsyncExitStack()
-        self.sid = self.progress = self.running = self.timer = None
+        self.sid = self.child = self.running = self.timer = self.cwd = None
         self.steering = self.prompt_task = self.extra = None
         self.text = []
         self.model = self.option = self.plan = self.checkpoint = None
         self.tool_kinds = {}
+        self.active_tools = {}
+        self.activity = (None, None)
         self.can_resume = self.can_close = self.in_prompt = False
         self.auto_approve = False
         self.denied = False
@@ -71,6 +122,7 @@ class Session(acp.Client):
             await asyncio.gather(reply, exited, return_exceptions=True)
 
     async def open(self, command, cwd, model="default", *, resume_id=None):
+        self.cwd = cwd
         # SDK inherits a small OS allowlist, not the parent's API keys or Hermes environment.
         env = {
             k: os.environ[k]
@@ -155,12 +207,48 @@ class Session(acp.Client):
             self.tool_kinds[key] = None  # Conflicting kinds stay ambiguous for the whole turn.
         return self.tool_kinds.get(key)
 
-    def emit(self, event, name=None, preview=None, **kw):
-        if self.progress:
+    def emit(self, event, name=None, preview=None, *, flush=False, **kw):
+        callback = getattr(self.child, "tool_progress_callback", None)
+        if callback:
             try:
-                self.progress(event, name, preview, None, **kw)
+                callback(event, name, preview, None, **kw)
+                if flush and callable(getattr(callback, "_flush", None)):
+                    callback._flush()
             except Exception:  # noqa: BLE001 - trace failures must not interrupt the agent
                 log.warning("Hermes progress callback failed")
+
+    def sync_activity(self):
+        # Publish one immutable snapshot for list readers outside the ACP loop.
+        previous = self.activity[0]
+        self.activity = next(reversed(self.active_tools.values()), (None, None))
+        # Hermes has no public setter. Mirror only the category on our own child, never the preview.
+        if self.child is not None and getattr(self.child, "_current_tool", ...) == previous:
+            with suppress(AttributeError, TypeError):
+                self.child._current_tool = self.activity[0]
+                self.child._touch_activity(self.activity[0] or "ACP turn", persist=False)
+
+    def tool_update(self, call):
+        key = call.tool_call_id
+        kind = self.tool_kind(call)
+        name = "acp." + (kind or "tool")
+        previous = self.active_tools.get(key)
+        if not key.strip() or (not previous and call.session_update != "tool_call" and not call.status):
+            return
+        preview = tool_preview(call, kind, self.cwd)
+        if not preview and previous and previous[0] == name:
+            preview = previous[1]
+        done = call.status in ("completed", "failed")
+        if not previous and (call.session_update == "tool_call" or not done):
+            self.emit("tool.started", name, preview or call.status or "started")
+        elif previous and preview and preview != previous[1] and not done:
+            # Some adapters send the input after a bare pending event. Don't count a second tool.
+            self.emit("subagent.text", preview=f" [{name}: {preview}] ", flush=True)
+        if done:
+            self.active_tools.pop(key, None)
+            self.emit("tool.completed", name, result=preview or call.status, is_error=call.status == "failed")
+        else:
+            self.active_tools[key] = (name, preview)
+        self.sync_activity()
 
     async def session_update(self, session_id, update, **kw):
         if not self.sid or session_id != self.sid:
@@ -177,11 +265,7 @@ class Session(acp.Client):
             self.text.append(update.content.text)
             self.emit("subagent.text", preview=update.content.text)
         elif kind in ("tool_call", "tool_call_update"):
-            name = "acp." + (self.tool_kind(update) or "tool")
-            if kind == "tool_call":
-                self.emit("tool.started", name, update.status or "started")
-            if update.status in ("completed", "failed"):
-                self.emit("tool.completed", name, update.status, is_error=update.status == "failed")
+            self.tool_update(update)
         elif kind == "plan":
             # Each ACP plan replaces the previous snapshot, including an empty list.
             if self.plan != update.entries:
@@ -304,6 +388,9 @@ class Session(acp.Client):
             self.prompt_task = None
             self.in_prompt = self.auto_approve = False
             self.tool_kinds.clear()
+            if self.active_tools:
+                self.active_tools.clear()
+                self.sync_activity()
             if self.extra is not None:
                 self.extra.cancel()
                 await asyncio.gather(self.extra, return_exceptions=True)

@@ -89,6 +89,13 @@ class Peer:
     async def prompt(self, session_id, prompt, **kw):
         text = prompt[0].text
         if text.startswith("wait for correction"):
+            if text.endswith((" A", " B")):
+                # Same remote IDs, different inputs. Like Claude, send details after the pending event.
+                command = "git status --short" if text.endswith(" A") else "pytest -q"
+                pending = acp.start_tool_call("cmd", "Terminal", kind="execute", status="pending")
+                detail = acp.update_tool_call("cmd", raw_input={"command": command})
+                for update in (pending, detail):
+                    await self.conn.session_update(session_id=session_id, update=update)
             self.value = await asyncio.wait_for(self.correction, 12)
             if self.mode == "agy":
                 return schema.PromptResponse(stop_reason="end_turn")
@@ -109,7 +116,13 @@ class Peer:
             )
             await self.conn.session_update(session_id=session_id, update=update)
         elif text.startswith("Read only test.txt "):
-            update = acp.start_tool_call("read", "Read fixture", kind="read", status="in_progress")
+            update = acp.start_tool_call(
+                "read",
+                "Read fixture",
+                kind="read",
+                status="in_progress",
+                locations=[schema.ToolCallLocation(path=str(Path("test.txt").absolute()))],
+            )
             await self.conn.session_update(session_id=session_id, update=update)
             self.value = Path("test.txt").read_text()
             Path("value").write_text(self.value)
@@ -148,11 +161,16 @@ async def check_steering(home):
             target = session.steer_target
             assert target is not None
             if mode == "extension":
+                session.child = SimpleNamespace(_current_tool=None, tool_progress_callback=None)
+                call = acp.start_read_tool_call("open", "Read", "unfinished.txt")
+                await session.session_update("test", call)
+                assert session.child._current_tool == "acp.read"
                 assert (await session.steer(target, "idle"))["status"] == "not_injected"
                 assert (await session.steer(target, "missing"))["status"] == "unsupported"
                 assert session.steer_target is None
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
+                assert session.child._current_tool is None and session.activity == (None, None)
                 continue
             reply = await session.steer(target, "only here")
             assert reply["status"] == ("queued" if mode == "kiro" else "submitted"), reply
