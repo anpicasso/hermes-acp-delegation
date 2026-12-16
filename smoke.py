@@ -81,7 +81,7 @@ for key in list(os.environ):
         "XDG_RUNTIME_DIR",
     }:
         del os.environ[key]
-os.environ.update(HERMES_HOME=str(home), OPENAI_API_KEY="offline-parent-only")
+os.environ.update(HERMES_HOME=str(home), HERMES_DISABLE_LAZY_INSTALLS="1", OPENAI_API_KEY="offline-parent-only")
 cwd = home.parent / "task"
 cwd.mkdir()
 os.chdir(cwd)
@@ -239,6 +239,21 @@ def check(alias):
             assert failed["status"] == "failed" and "refusal" in str(failed), failed
             assert sum(m == "session/prompt" for m, _ in sent) == 1
             print("PASS terminal refusal without replay")
+            sent.clear()
+            failed = run(tasks=[{"option": alias, "goal": "crash"}])["results"][0]
+            assert failed["status"] == "failed" and "outcome unknown; do not replay" in str(failed), failed
+            assert "ACP transport failure" in str(failed), failed
+            assert not any(s in str(failed) for s in ("format_error", "HTTP 400", "peer-only diagnostic")), failed
+            assert sum(m == "initialize" for m, _ in sent) == sum(m == "session/prompt" for m, _ in sent) == 1
+            print("PASS process exit after prompt: transport failure without replay or stderr disclosure")
+            sent.clear()
+            spec = get_active_provider({"backend": "acp"}).agents[alias]
+            with patch.dict(spec, command=[*spec["command"][:-1], "fatal"]):
+                failed = run(tasks=[{"option": alias, "goal": "must not reach the peer"}])["results"][0]
+            assert failed["status"] == "failed" and "no prompt sent" in str(failed), failed
+            assert not any(s in str(failed) for s in ("format_error", "HTTP 400", "ImportError", "peer-secret")), failed
+            assert [m for m, _ in sent] == ["initialize"], sent
+            print("PASS fatal startup: no retry, prompt or stderr disclosure")
 
 
 def exercise(alias, sent, started, cancelled, caps):
@@ -283,7 +298,7 @@ def exercise(alias, sent, started, cancelled, caps):
         child = row["subagent_id"]
         assert row["protocol"] == "acp/1", row
         if len(sys.argv) < 3:
-            assert row["accepting_steer"], row
+            assert row["resolved_model"] == "m1" and row["accepting_steer"], row
             assert row["current_tool"] == "acp.read" and row["tool_preview"] == "test.txt", row
             agent = _active_subagents[child]["agent"]
             assert _child_activity_fingerprint(agent)[1] == "acp.read"
@@ -294,7 +309,7 @@ def exercise(alias, sent, started, cancelled, caps):
                 "other-session",
                 lambda _: json.dumps({"subagents": [{"subagent_id": child}]}),
             )
-            assert "tool_preview" not in other
+            assert "tool_preview" not in other and "resolved_model" not in other
             print("PASS before steer: list and trace show acp.read(test.txt); native monitor shows acp.read")
             marker = secrets.token_hex(12)
             args = {"action": "steer", "subagent_id": child, "message": marker}
@@ -315,6 +330,7 @@ def exercise(alias, sent, started, cancelled, caps):
     assert "acp." in trace, trace[:550]
     assert "missed_steer" not in entry
     if len(sys.argv) < 3:
+        assert entry["route"]["resolved_model"] == "m1" and entry["route"]["model"] == route, entry
         assert _child_activity_fingerprint(agent)[1] is None
         assert marker in entry["summary"]
         print("PASS live steering, owner check, timeout without replay and receipt in original turn")
@@ -431,6 +447,9 @@ def check_parallel():
             reply = control("steer", subagent_id=row["subagent_id"], message=markers[row["goal"]])
             assert reply["status"] == "injected", reply
         entries = job.result()["results"]
+        expected = "test/m1@max" if advanced else "test/default"
+        for entry in entries:
+            assert entry["route"]["model"] == expected and entry["route"]["resolved_model"] == "m1", entry
         assert [entry["summary"] for entry in entries] == ["m1:" + markers[goal] for goal in goals], entries
     print("PASS concurrent ACP children with identical remote IDs: isolated command previews and corrections")
 

@@ -27,7 +27,7 @@ from hermes_cli.plugin_session import in_delegated_child
 from openai.types.chat import ChatCompletion
 from persistence_assembly import open_persistence, profile_scope
 
-from .session import Session, split_selection
+from .session import ProcessExited, Session, split_selection
 
 ENDPOINT = "acp-delegation://local/v1"
 log = logging.getLogger(__name__)
@@ -35,7 +35,12 @@ IDLE_SECONDS = 300
 
 
 class BridgeError(RuntimeError):
-    status_code = 400  # Terminal delegation error: never replay a possibly side-effecting task.
+    """The delegated turn ended without a usable response."""
+
+
+def classify_error(error, **kwargs):
+    if isinstance(error, BridgeError):
+        return {"reason": "incomplete_response", "retryable": False, "should_fallback": False}
 
 
 def configured_agents():
@@ -409,9 +414,16 @@ class Bridge(DelegationProvider):
                 return BridgeError("ACP interrupted")
             if isinstance(exc, BridgeError):
                 return exc
+            if isinstance(exc, (OSError, EOFError)):
+                # A retryable connection exception here would let Hermes replay the whole turn.
+                with self.lock:
+                    session = self.active[task_id][1]
+                reason = str(exc) if isinstance(exc, ProcessExited) else type(exc).__name__
+                outcome = "outcome unknown; do not replay" if session else "no prompt sent"
+                return BridgeError(f"ACP transport failure ({reason}); {outcome}")
             detail = (
                 redact_sensitive_text(str(exc)[:300], force=True)
-                if isinstance(exc, (acp.RequestError, ValueError, OSError))
+                if isinstance(exc, (acp.RequestError, ValueError))
                 else ""
             )
             return BridgeError(f"ACP {type(exc).__name__}: {detail}")
@@ -496,6 +508,9 @@ class Bridge(DelegationProvider):
                 await asyncio.wait_for(session.open(spec["command"], cwd, selected, **resume), 60)
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
+            if session.resolved_model:
+                route = getattr(child, "_delegate_route", None) or {}
+                child._delegate_route = {**route, "resolved_model": session.resolved_model}
             with self.lock:
                 if task_id in self.active:
                     self.active[task_id] = (self.active[task_id][0], session)
@@ -567,6 +582,7 @@ class Bridge(DelegationProvider):
                 if owner is not None:
                     row.update(accepting_steer=bool(row.get("accepting_steer") and target), protocol="acp/1")
                 if session is not None:
+                    row["resolved_model"] = session.resolved_model
                     row["current_tool"], row["tool_preview"] = session.activity
             return json.dumps(payload, ensure_ascii=False)
         return result
@@ -579,6 +595,7 @@ def register(ctx):
     ctx.on_unload(bridge.shutdown)
     ctx.register_delegation_provider(bridge)
     ctx.register_hook("subagent_start", bridge.on_start)
+    ctx.register_hook("transform_api_error_classification", classify_error)
     ctx.register_hook("pre_llm_call", partial(bridge.bind, ctx))
     ctx.register_middleware("tool_execution", bridge.controls)
     ctx.register_middleware("llm_execution", bridge.execute)

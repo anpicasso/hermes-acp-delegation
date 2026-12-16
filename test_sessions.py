@@ -23,6 +23,15 @@ class Peer:
     async def initialize(self, **kw):
         caps = schema.SessionCapabilities(resume={}, close={})
         self.mode = sys.argv[2] if len(sys.argv) > 2 else ""
+        if self.mode in ("fatal", "temporary", "recover"):
+            attempts = Path(self.mode)
+            with attempts.open("a") as f:
+                f.write("x")
+            print("discard-me" + "!" * 200000, file=sys.stderr)
+            print("password=peer-secret", file=sys.stderr)
+            print("Authorization: Bearer peer-secret\nImportError: missing module", file=sys.stderr, flush=True)
+            if self.mode != "recover" or attempts.stat().st_size == 1:
+                os._exit(1 if self.mode == "fatal" else 75)
         self.correction = asyncio.Future()
         info = meta = agent_meta = None
         if self.mode == "extension":
@@ -72,6 +81,15 @@ class Peer:
             )
             await self.conn.session_update(session_id="test", update=update)
         self.model, self.value = "m1", "empty"
+        if self.mode == "defaults":
+            options = self.options()
+            for option in options:
+                option.current_value = "default"
+                option.options = [schema.SessionConfigSelectOption(name="Default", value="default")]
+            return schema.NewSessionResponse(session_id="test", config_options=options)
+        if self.mode == "legacy":
+            models = schema.SessionModelState(current_model_id="legacy-model", available_models=[])
+            return schema.NewSessionResponse(session_id="test", models=models)
         return schema.NewSessionResponse(session_id="test", config_options=self.options())
 
     async def resume_session(self, session_id, **kw):
@@ -145,6 +163,9 @@ class Peer:
             self.cancelled = asyncio.Event()
             await asyncio.wait_for(self.cancelled.wait(), 6)
             return schema.PromptResponse(stop_reason="cancelled")
+        elif text == "crash":
+            print("peer-only diagnostic", file=sys.stderr, flush=True)
+            os._exit(75)
         elif text == "fail":
             return schema.PromptResponse(stop_reason="refusal")
         elif text == "effort":
@@ -292,6 +313,35 @@ async def check_steering(home):
     print("PASS custom tool input alongside shared ACP steering and preview filtering")
 
 
+async def check_startup(command, home):
+    from unittest import TestCase
+
+    from plugin.session import ProcessExited, Session
+
+    for mode, expected in (("fatal", "x"), ("temporary", "xx"), ("recover", "xx")):
+        session = Session()
+        with TestCase().assertLogs("plugin.session") as logs:
+            try:
+                await asyncio.wait_for(session.open([*command, mode], str(home)), 10)
+                assert mode == "recover" and session.resolved_model == "m1"
+            except ProcessExited as exc:
+                assert mode != "recover" and exc.status == (1 if mode == "fatal" else 75)
+            finally:
+                await session.close()
+        assert (home / mode).read_text() == expected
+        output = "".join(logs.output)
+        assert output.count("ImportError: missing module") == (2 if mode == "temporary" else 1), output
+        assert not any(marker in output for marker in ("peer-secret", "discard-me", "!!!"))
+        assert session.stderr_task is None and not session.stderr_tail
+    session = Session()
+    try:
+        await session.open([*command, "legacy"], str(home))
+        assert session.resolved_model == "legacy-model" and session.model is None
+    finally:
+        await session.close()
+    print("PASS bounded redacted stderr, transient startup retry only and legacy model reporting")
+
+
 async def check_discovery(command, home):
     from unittest.mock import AsyncMock, patch
 
@@ -302,6 +352,7 @@ async def check_discovery(command, home):
         result = await discover([*command, "env"], str(home))
         assert result["quota"] is None and result["default"] == "m1@low"
 
+    assert (await discover([*command, "defaults"], str(home)))["default"] == "default"
     for mode, meter in (
         ("generic", {"meterId": "daily", "window": "P1D", "usedPercent": 12}),
         ("kiro", {"meterId": "credits", "unit": "credits", "used": 1.25, "limit": 10, "resetsAt": "2027-01-01"}),
@@ -347,12 +398,18 @@ async def check(home):
     from agent.subagent_lifecycle import bind_subagent_parent
     from hermes_cli.plugins_state import PluginState
 
-    from plugin import Bridge, BridgeError, claim_session, split_selection
+    from plugin import Bridge, BridgeError, claim_session, classify_error, split_selection
+
+    assert classify_error(ConnectionError()) is None
+    assert classify_error(BridgeError()) == {
+        "reason": "incomplete_response", "retryable": False, "should_fallback": False,
+    }
 
     agent = {"command": [sys.executable, str(Path(__file__).resolve()), "peer"]}
     settings = {"agents": {"test": agent}}
     config = {"plugins": {"entries": {"acp-delegation": {"settings": settings}}}}
     (home / "config.yaml").write_text(json.dumps(config))
+    await check_startup(agent["command"], home)
     await check_steering(home)
     await check_discovery(agent["command"], home)
     a, b = Bridge(), Bridge()

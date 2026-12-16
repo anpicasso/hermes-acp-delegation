@@ -1,6 +1,7 @@
 """One local ACP process and session per delegated child."""
 
 import asyncio
+import errno
 import logging
 import os
 import re
@@ -81,9 +82,18 @@ def tool_preview(call, kind, cwd, adapter):
     return redact_sensitive_text(value, force=True)[:120]
 
 
+class ProcessExited(ConnectionError):
+    def __init__(self, status):
+        super().__init__(f"ACP process exited with status {status}")
+        self.status = status
+
+
 class Session(acp.Client):
     def __init__(self):
         self.stack = AsyncExitStack()
+        self.stderr_task = self.resolved_model = None
+        self.stderr_tail = b""
+        self.stopping = False
         self.identity = None
         self.sid = self.child = self.running = self.timer = self.cwd = None
         self.adapter = Adapter()
@@ -113,24 +123,45 @@ class Session(acp.Client):
     async def ext_notification(self, method, params):
         pass
 
+    async def _drain_stderr(self, stream):
+        # Read chunks, not lines: even an unterminated diagnostic can fill the pipe.
+        while chunk := await stream.read(4096):
+            self.stderr_tail = (self.stderr_tail + chunk)[-4096:]
+
+    def _log_exit(self, status):
+        if self.stopping or not self.stderr_tail:
+            return
+        tail, self.stderr_tail = self.stderr_tail, b""
+        if len(tail) == 4096:  # Never redact a credential starting halfway through a line.
+            tail = tail.partition(b"\n")[2]
+        text = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", tail.decode(errors="replace"))
+        if "PRIVATE KEY" in text:
+            return
+        # Omit whole credential lines, even for short, provider-specific tokens.
+        text = "\n".join(line for line in text.splitlines() if not re.search(
+            r"(?i)authorization|bearer|cookie|password|passwd|token|secret|api[_ -]?key|private key", line
+        ))
+        if text:
+            safe = redact_sensitive_text(text, force=True, redact_url_credentials=True, secret_file=True)
+            log.warning("ACP process exited (%s); stderr: %r", status, safe)
+
     async def request(self, call):
         # The SDK stops reading on EOF but may leave an outstanding request unresolved.
         reply = asyncio.ensure_future(call)
         exited = asyncio.create_task(self.proc.wait())
         try:
             await asyncio.wait((reply, exited), return_when=asyncio.FIRST_COMPLETED)
-            if not reply.done():
-                raise ConnectionError(f"ACP process exited with status {exited.result()}")
-            return reply.result()
+            if reply.done():
+                return reply.result()
+            with suppress(Exception):  # Diagnostics must not obscure the transport error.
+                self._log_exit(exited.result())
+            raise ProcessExited(exited.result())
         finally:
             exited.cancel()
             reply.cancel()
             await asyncio.gather(reply, exited, return_exceptions=True)
 
-    async def open(
-        self, command, cwd, selection="default", *, resume_id=None, resume_model=None, **connection_kwargs
-    ):
-        self.cwd = cwd
+    async def _initialize(self, command, cwd, **connection_kwargs):
         # SDK inherits a small OS allowlist, not the parent's API keys or Hermes environment.
         env = {
             k: os.environ[k]
@@ -152,13 +183,36 @@ class Session(acp.Client):
                 *command,
                 cwd=cwd,
                 env=env,
-                transport_kwargs={"stderr": asyncio.subprocess.DEVNULL, "limit": 16 << 20},
+                transport_kwargs={"stderr": asyncio.subprocess.PIPE, "limit": 16 << 20},
                 **connection_kwargs,
             )
         )
-        hello = await self.request(
+        self.stderr_task = asyncio.create_task(self._drain_stderr(self.proc.stderr))
+        return await self.request(
             self.conn.initialize(protocol_version=1, client_capabilities=schema.ClientCapabilities())
         )
+
+    async def open(
+        self, command, cwd, selection="default", *, resume_id=None, resume_model=None, **connection_kwargs
+    ):
+        self.cwd = cwd
+        # Only retry a transient launcher/handshake failure. Never replay a session request.
+        for attempt in range(2):
+            try:
+                hello = await self._initialize(command, cwd, **connection_kwargs)
+                break
+            except OSError as exc:
+                transient = (
+                    exc.status == 75 if isinstance(exc, ProcessExited)  # EX_TEMPFAIL
+                    else exc.errno == errno.EAGAIN or isinstance(exc, TimeoutError)
+                )
+                if attempt or not transient:
+                    raise
+                await self.close()
+                self.stopping = self.quota_advertised = False
+                if self.commands_ready is not None:
+                    self.commands_ready.clear()
+                await asyncio.sleep(0.1)
         if hello.protocol_version != 1:
             raise ValueError("Server did not negotiate ACP v1")
         self.adapter = adapter_for(hello, command)
@@ -195,6 +249,12 @@ class Session(acp.Client):
         else:
             raise ValueError("Model not advertised by this session; use an exact ID or /default")
         await self.ensure_selection()
+        # Legacy ACP model state is informational, not a selectable or resumable pin.
+        resolved = self.model
+        if not resolved or resolved == "default":
+            resolved = getattr(getattr(session, "models", None), "current_model_id", None)
+        if resolved and resolved != "default" and len(resolved) <= 256 and resolved.isprintable():
+            self.resolved_model = redact_sensitive_text(resolved, force=True, redact_url_credentials=True)
         return available
 
     async def select(self, category, value):
@@ -238,7 +298,7 @@ class Session(acp.Client):
         models = await self.open(command, cwd, observers=[observe])
         level = selector(self.options, "thought_level")
         default = self.model or "default"
-        if level and level.current_value:
+        if level and level.current_value and not (default == level.current_value == "default"):
             default += "@" + level.current_value
         groups = {}
         # ACP v1 returns a fresh set of options after each model change, not a global matrix.
@@ -430,6 +490,7 @@ class Session(acp.Client):
         return answer, result.usage
 
     async def cancel(self):
+        self.stopping = True
         self.steering = None
         self.auto_approve = False
         running = self.running
@@ -441,6 +502,7 @@ class Session(acp.Client):
             running.cancel()
 
     async def close(self):
+        self.stopping = True
         self.steering = None
         self.auto_approve = False
         if self.timer:
@@ -457,3 +519,9 @@ class Session(acp.Client):
             except Exception as exc:  # noqa: BLE001 - preserve the original turn result
                 # SDK close can race a server closing its own message queue at EOF.
                 log.warning("ACP shutdown: %s", type(exc).__name__)
+            finally:
+                if self.stderr_task:
+                    self.stderr_task.cancel()
+                    await asyncio.gather(self.stderr_task, return_exceptions=True)
+                    self.stderr_task = None
+                self.stderr_tail = b""
