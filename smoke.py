@@ -150,6 +150,7 @@ def check_discovery(route):
         data = invoke("tool_call", {"calls": [{"name": "acp_discover", "arguments": args}]})
     assert data.get("client") == alias and "error" not in data, data
     if len(sys.argv) < 3:
+        assert data["quota"] is None
         assert data["default"] == "m1@low" and data["capabilities"] == {"steer": True, "resume": True}
         assert data["models"] == [{"ids": ["m1"], "efforts": ["low", "max"]}, {"ids": ["m2"], "efforts": []}]
     if selection != "default":
@@ -332,6 +333,8 @@ def exercise(alias, sent, started, cancelled, caps):
         require_compression_lease=False,
     )
     parent.session_id = rotated
+    if len(sys.argv) < 3:
+        os.chdir(home.parent)  # Parent moves between spawn and both live and cold continue.
     followup = "Without using tools repeat that exact line again. Nothing else."
     result = run(action="continue", subagent_id=child, message=followup)
     entry = result["results"][0]
@@ -340,7 +343,7 @@ def exercise(alias, sent, started, cancelled, caps):
         "session/prompt",
         {"sessionId": session, "prompt": [{"type": "text", "text": followup}]},
     ), sent[-1]
-    print(alias, "PASS same-session continue after removing file", flush=True)
+    print(alias, "PASS same-session continue in original workspace after removing file", flush=True)
     key, live = next((k, s) for k, s in bridge.sessions.items() if s.sid == session)
     assert caps and live.can_resume == (caps[0].get("resume") is not None)
     assert live.can_close == (caps[0].get("close") is not None)
@@ -379,7 +382,7 @@ def exercise(alias, sent, started, cancelled, caps):
             {"sessionId": session, "prompt": [{"type": "text", "text": followup}]},
         )
         expected_prompts += 1
-        print(alias, "PASS cold continue, same ID and model, marker recalled", flush=True)
+        print(alias, "PASS cold continue, same ID, workspace and model, marker recalled", flush=True)
         if len(sys.argv) < 3:
             proc = bridge.sessions[key].proc
             manager.discover_and_load(force=True)
@@ -391,6 +394,7 @@ def exercise(alias, sent, started, cancelled, caps):
             print("PASS hot reload closed the previous process, thread and loop")
     else:
         print(alias, "No resumable model; live continue only", flush=True)
+    os.chdir(cwd)
     started.clear()
     with ThreadPoolExecutor(1) as pool:
         job = pool.submit(run, action="continue", subagent_id=child, message="Reply only OK. No tools.")

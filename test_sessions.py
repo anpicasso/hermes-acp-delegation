@@ -63,6 +63,14 @@ class Peer:
         return options
 
     async def new_session(self, **kw):
+        if self.mode == "env":
+            assert "PARENT_SECRET" not in os.environ
+        if self.mode in ("agy", "generic"):
+            update = schema.AvailableCommandsUpdate(
+                session_update="available_commands_update",
+                available_commands=[schema.AvailableCommand(name="usage", description="Quota")],
+            )
+            await self.conn.session_update(session_id="test", update=update)
         self.model, self.value = "m1", "empty"
         return schema.NewSessionResponse(session_id="test", config_options=self.options())
 
@@ -86,9 +94,17 @@ class Peer:
         self.cancelled.set()
 
     async def ext_method(self, method, params):
+        if method == "kiro/account/getUsage":
+            assert self.mode == "kiro" and params == {}
+            return {"success": True, "data": {
+                "billingCycleReset": "2027-01-01", "planName": "private",
+                "usageBreakdowns": [{"resourceType": "CREDIT", "used": 1.25, "limit": 10}],
+            }}
         assert params["sessionId"] == "test"
         if self.mode == "kiro":
             assert method == "session/steer" and set(params) == {"sessionId", "message"}
+            if params["message"] == "invalid receipt":
+                return {"queued": True, "messageId": " "}
             self.correction.set_result(params["message"])
             return {"queued": True, "messageId": "first"}
         assert self.mode == "extension" and method == "session/steering"
@@ -105,7 +121,12 @@ class Peer:
 
     async def prompt(self, session_id, prompt, **kw):
         text = prompt[0].text
-        if text.startswith("wait for correction"):
+        if text == "/usage" and self.mode == "generic":
+            self.value = "private\nDaily Limit Used: 12%\nContext: 42%"
+        elif text == "/usage":
+            assert self.mode == "agy"
+            self.value = "private\n- Context: 123 tokens (4%)\n  - Weekly Limit Remaining: 87% (resets 2026-12-22 08:43 UTC)"
+        elif text.startswith("wait for correction"):
             if text.endswith((" A", " B")):
                 # Same remote IDs, different inputs. Like Claude, send details after the pending event.
                 command = "git status --short" if text.endswith(" A") else "pytest -q"
@@ -163,7 +184,10 @@ class Peer:
 
 
 async def check_steering(home):
-    from plugin.session import Session, steering_mode
+    from unittest.mock import patch
+
+    from plugin import custom
+    from plugin.session import Session
 
     for mode in ("v2", "", "extension", "kiro", "agy"):
         session = Session()
@@ -202,8 +226,12 @@ async def check_steering(home):
                 await asyncio.gather(job, return_exceptions=True)
                 assert session.child._current_tool is None and session.activity == (None, None)
                 continue
+            if mode == "kiro":
+                assert (await session.steer(target, "invalid receipt"))["status"] == "unknown"
             reply = await session.steer(target, "only here")
             assert reply["status"] == ("queued" if mode == "kiro" else "submitted"), reply
+            if mode == "agy":
+                assert session.steer_target is None
             assert (await job)[0] == "m1:only here"
             assert (await session.steer(target, "late"))["status"] == "unsupported"
             if mode == "agy":
@@ -212,15 +240,106 @@ async def check_steering(home):
                 session.prompt_task = loop.create_future()
                 loop.call_soon(session.prompt_task.set_result, None)
                 assert (await session.steer(session.prompt_task, "late"))["status"] == "not_injected"
+                await session.adapter.cleanup()
+
+                async def pending(**kw):
+                    await asyncio.Event().wait()
+
+                with patch.object(session.conn, "prompt", pending):
+                    job = asyncio.create_task(session.prompt("wait", yolo=True))
+                    await asyncio.sleep(0)
+                    assert (await session.steer(session.steer_target, "once"))["status"] == "submitted"
+                    extra = session.adapter.extra
+                    await session.cancel()
+                    job.cancel()
+                    await asyncio.gather(job, return_exceptions=True)
+                    assert job.cancelled() and extra.cancelled() and session.adapter.extra is None
+                    assert session.steering is None and not session.auto_approve
         finally:
             await session.close()
+
     hello = schema.InitializeResponse(protocol_version=1, field_meta={"steering": {"supported": "false"}})
-    assert steering_mode(hello, ["agy", "acp"]) is None
+    assert custom.adapter_for(hello, ["agy", "acp"]).steering_for(hello) is None
     hello.agent_info = schema.Implementation(name="Antigravity ACP Server", version="1.4.9")
-    assert steering_mode(hello, []) is None
+    assert custom.adapter_for(hello, []).steering_for(hello) is None
+    hello.agent_info = None
     hello.agent_capabilities = schema.AgentCapabilities(field_meta={"kiro": {}})
-    assert steering_mode(hello, []) is None and steering_mode(hello, ["--agent-engine=v3"]) == "kiro"
+    assert custom.adapter_for(hello, []).steering_for(hello) is None
+    kiro = custom.adapter_for(hello, ["--agent-engine=v3"])
+    assert kiro.steering_for(hello) == kiro.queue
+    hello.field_meta = {"steering": {"supported": True}}
+    assert kiro.steering_for(hello) == kiro.shared_steer
     print("PASS ACP v1 guard, unsupported, idle, missing method, Kiro queue and Antigravity late output")
+
+    class Example(custom.Adapter):
+        @classmethod
+        def detect(cls, hello, command):
+            return cls() if command[-1] == "extension" else None
+
+        def command(self, args):
+            return args.get("script")
+
+    session = Session()
+    try:
+        with patch.object(custom, "ADAPTERS", (*custom.ADAPTERS, Example)):
+            await session.open([sys.executable, str(Path(__file__).resolve()), "peer", "extension"], str(home))
+        assert session.steering == session.adapter.shared_steer
+        call = acp.start_tool_call("x", "Run", kind="execute", raw_input={"script": "git status private"})
+        session.tool_update(call)
+        assert session.activity == ("acp.execute", "git status …")
+    finally:
+        await session.close()
+    print("PASS custom tool input alongside shared ACP steering and preview filtering")
+
+
+async def check_discovery(command, home):
+    from unittest.mock import AsyncMock, patch
+
+    from plugin import discover
+    from plugin.session import Session
+
+    with patch.dict(os.environ, PARENT_SECRET="not inherited"):
+        result = await discover([*command, "env"], str(home))
+        assert result["quota"] is None and result["default"] == "m1@low"
+
+    for mode, meter in (
+        ("generic", {"meterId": "daily", "window": "P1D", "usedPercent": 12}),
+        ("kiro", {"meterId": "credits", "unit": "credits", "used": 1.25, "limit": 10, "resetsAt": "2027-01-01"}),
+        ("agy", {"meterId": "weekly", "window": "P7D", "remainingPercent": 87, "resetsAt": "2026-12-22T08:43:00Z"}),
+    ):
+        result = await discover([*command, mode], str(home))
+        assert result["quota"]["pools"][0]["meters"] == [meter]
+        assert "private" not in json.dumps(result)
+
+    session = Session()
+    session.sid = "current"
+    session.commands_ready = asyncio.Event()
+    session.commands_ready.set()
+    session.prompt = AsyncMock()
+    for session.commands in (("other", {"usage"}), ("current", {"usage-report"}), ("current", set())):
+        assert await session.adapter.quota(session, False) is None
+    session.commands = ("current", {"usage"})
+    send = AsyncMock(return_value={"pools": [{"poolId": "plan", "label": "private", "meters": [
+        {"meterId": "balance", "remaining": 0, "used": True, "unit": "private@example.com"},
+    ]}]})
+    session.proc = SimpleNamespace(wait=asyncio.Event().wait)
+    session.conn = SimpleNamespace(_conn=SimpleNamespace(send_request=send))
+    assert await session.adapter.quota(session, True) == {"pools": [
+        {"poolId": "plan", "meters": [{"meterId": "balance", "remaining": 0}]}
+    ]}
+    send.assert_awaited_once_with("quota/status", {})
+    send.side_effect = TimeoutError
+    assert await session.adapter.quota(session, True) is None
+    session.prompt.assert_not_awaited()
+    session.commands = ("current", {"/usage"})
+    session.prompt.return_value = (json.dumps(send.return_value), None)
+    assert (await session.adapter.quota(session, False))["pools"][0]["meters"] == [
+        {"meterId": "balance", "remaining": 0}
+    ]
+    session.prompt.assert_awaited_once_with("/usage", yolo=False)
+    session.prompt.return_value = ("Context: 18%\nMonthly Limit Remaining: 101%", None)
+    assert await session.adapter.quota(session, False) is None
+    print("PASS parent secret excluded, shared quota precedence, filtering, Kiro and advertised /usage only")
 
 
 async def check(home):
@@ -235,6 +354,7 @@ async def check(home):
     config = {"plugins": {"entries": {"acp-delegation": {"settings": settings}}}}
     (home / "config.yaml").write_text(json.dumps(config))
     await check_steering(home)
+    await check_discovery(agent["command"], home)
     a, b = Bridge(), Bridge()
     assert not a.discovery_clients()
     assert split_selection("org/m@v", ["org/m@v"]) == ("org/m@v", None)
@@ -258,13 +378,14 @@ async def check(home):
     with bind_subagent_parent(SimpleNamespace(_delegation_backend="model_map")):
         assert "error" in json.loads(a.discover(args))
     assert "error" in json.loads(a.discover({**args, "command": []}))
+    assert json.loads(a.discover(args))["quota"] is None
     assert json.loads(a.discover(args))["models"] == [{"ids": ["org/m@v"], "efforts": None}]
     assert a.loop is None
     print("PASS named routes, session backend, static discovery and literal model IDs")
     state = PluginState("acp-delegation")
 
-    async def turn(bridge, message, first=False, key="child", route="test/m1"):
-        args = ("task", route, str(home), message, first, "owner", state)
+    async def turn(bridge, message, first=False, key="child", route="test/m1", cwd=home, worktree=None):
+        args = ("task", route, str(cwd), message, first, "owner", state, worktree)
         answer, _ = await bridge.run(
             SimpleNamespace(is_interrupted=False, tool_progress_callback=None), key, route, args
         )
@@ -276,7 +397,18 @@ async def check(home):
         except BridgeError:
             return None
 
-    state.set("race", {"sid": "one", "model": "m1"})
+    state.set("old", {"sid": "original", "model": "m1"})
+    legacy = ("old", str(home))
+    state.set("blocked", None)
+    try:
+        claim_session(state, "blocked", "m1", legacy=legacy)
+    except BridgeError:
+        pass
+    else:
+        raise AssertionError("Invalidated state fell back to a legacy record")
+    assert claim_session(state, "new", "m1", legacy=legacy)["cwd"] == str(home.resolve())
+    assert state.get("old") is None
+    state.set("race", {"sid": "one", "model": "m1", "cwd": str(home.resolve())})
     with ThreadPoolExecutor(2) as pool:
         assert list(pool.map(claim, range(2))).count("one") == 1
 
@@ -295,10 +427,19 @@ async def check(home):
         assert await turn(a, "effort", **pin) == "m1:max"
         assert await turn(b, "effort", **pin) == "m1:max"
         print("PASS unsupported selections blocked before prompt; live and resumed effort pinned")
+        moved = home / "moved"
+        moved.mkdir()
         assert await turn(a, "alpha", True) == "m1:alpha"
-        assert await turn(a, "switch") == "m2:alpha"
+        for bridge in (a, b):
+            try:
+                await turn(bridge, "forbidden", cwd=moved, worktree=str(moved.resolve()))
+            except BridgeError:
+                pass
+            else:
+                raise AssertionError("Cross-worktree continuation accepted")
+        assert await turn(a, "switch", cwd=moved) == "m2:alpha"
         assert await turn(a, "recall") == "m1:alpha"
-        assert await turn(b, "beta") == "m1:beta"
+        assert await turn(b, "beta", cwd=moved) == "m1:beta"
         assert await turn(a, "recall") == "m1:beta"
         try:
             await turn(b, "fail")
@@ -322,7 +463,7 @@ async def check(home):
         else:
             raise AssertionError("Reused unverified state")
         assert await turn(a, "local", True, "unsaved") == "m1:local"
-        assert await turn(a, "recall", key="unsaved") == "m1:local"
+        assert await turn(a, "recall", key="unsaved", cwd=moved) == "m1:local"
     finally:
         for bridge in (a, b):
             for key in list(bridge.sessions):

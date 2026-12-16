@@ -11,6 +11,8 @@ import acp
 from acp import schema
 from agent.redact import redact_sensitive_text
 
+from .custom import Adapter, adapter_for
+
 log = logging.getLogger(__name__)
 
 
@@ -34,33 +36,11 @@ def split_selection(value, known_models):
     return model, effort
 
 
-def steering_mode(hello, command):
-    # ACP v1 has no standard steer. Prefer the advertised extension over agent-specific paths.
-    steering = (hello.field_meta or {}).get("steering")
-    if isinstance(steering, dict) and steering.get("supported") is True:
-        return "extension"
-    meta = getattr(hello.agent_capabilities, "field_meta", None) or {}
-    kiro = meta.get("kiro")
-    if isinstance(kiro, dict):
-        methods = kiro.get("extensionMethods")
-        if (isinstance(methods, list) and "_session/steer" in methods) or "--agent-engine=v3" in command:
-            return "kiro"
-    info = hello.agent_info
-    if (
-        info
-        and info.name == "Antigravity ACP Server"
-        and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,6}){2}", info.version)
-        and tuple(map(int, info.version.split("."))) >= (1, 5, 0)
-    ):
-        return "antigravity"
-    return None
-
-
-def tool_preview(call, kind, cwd):
+def tool_preview(call, kind, cwd, adapter):
     # Only selected structured fields. Titles, patches, output and arbitrary arguments are not previews.
     args = call.raw_input if isinstance(call.raw_input, dict) else {}
     if kind == "execute":
-        command = args.get("command") or args.get("cmd") or args.get("CommandLine")
+        command = adapter.command(args)
         if isinstance(command, list):
             if len(command) > 64 or not all(isinstance(s, str) and len(s) <= 4096 for s in command):
                 return None
@@ -86,9 +66,7 @@ def tool_preview(call, kind, cwd):
             return None
         value = prefix.group() + (" …" if prefix.end() < len(value) else "")
     elif kind in ("read", "edit", "delete", "move", "search"):
-        path = args.get("path") or args.get("file_path") or args.get("filePath") or args.get("Path")
-        if call.locations:
-            path = call.locations[0].path
+        path = call.locations[0].path if call.locations else adapter.path(args)
         if not isinstance(path, str) or not path or len(path) > 4096:
             return None
         value = os.path.normpath(path.replace("\\", "/"))
@@ -108,7 +86,8 @@ class Session(acp.Client):
         self.stack = AsyncExitStack()
         self.identity = None
         self.sid = self.child = self.running = self.timer = self.cwd = None
-        self.steering = self.prompt_task = self.extra = None
+        self.adapter = Adapter()
+        self.steering = self.prompt_task = None
         self.text = []
         self.model = self.effort = self.options = self.plan = self.checkpoint = None
         self.tool_kinds = {}
@@ -117,6 +96,8 @@ class Session(acp.Client):
         self.can_resume = self.can_close = self.in_prompt = False
         self.auto_approve = False
         self.denied = False
+        self.commands_ready = None
+        self.quota_advertised = False
 
     # The SDK's protocol stubs return None, which can look like a successful write.
     async def _unsupported(self, *args, **kwargs):
@@ -146,7 +127,9 @@ class Session(acp.Client):
             reply.cancel()
             await asyncio.gather(reply, exited, return_exceptions=True)
 
-    async def open(self, command, cwd, selection="default", *, resume_id=None, resume_model=None):
+    async def open(
+        self, command, cwd, selection="default", *, resume_id=None, resume_model=None, **connection_kwargs
+    ):
         self.cwd = cwd
         # SDK inherits a small OS allowlist, not the parent's API keys or Hermes environment.
         env = {
@@ -170,6 +153,7 @@ class Session(acp.Client):
                 cwd=cwd,
                 env=env,
                 transport_kwargs={"stderr": asyncio.subprocess.DEVNULL, "limit": 16 << 20},
+                **connection_kwargs,
             )
         )
         hello = await self.request(
@@ -177,7 +161,8 @@ class Session(acp.Client):
         )
         if hello.protocol_version != 1:
             raise ValueError("Server did not negotiate ACP v1")
-        self.steering = steering_mode(hello, command)
+        self.adapter = adapter_for(hello, command)
+        self.steering = self.adapter.steering_for(hello)
         caps = getattr(hello.agent_capabilities, "session_capabilities", None)
         self.can_close = getattr(caps, "close", None) is not None
         self.can_resume = getattr(caps, "resume", None) is not None
@@ -240,7 +225,17 @@ class Session(acp.Client):
             raise ValueError("ACP model changed during selection; no prompt sent")
 
     async def discover(self, command, cwd):
-        models = await self.open(command, cwd)
+        # SDK 0.9 drops the optional quota capability from its typed initialize result.
+        def observe(event):
+            result = event.message.get("result")
+            if event.direction != "incoming" or not isinstance(result, dict) or self.sid:
+                return
+            if result.get("protocolVersion") == 1:
+                caps = result.get("agentCapabilities") or {}
+                self.quota_advertised = isinstance(caps.get("quota"), dict)
+
+        self.commands_ready = asyncio.Event()
+        models = await self.open(command, cwd, observers=[observe])
         level = selector(self.options, "thought_level")
         default = self.model or "default"
         if level and level.current_value:
@@ -264,6 +259,17 @@ class Session(acp.Client):
             "capabilities": {"steer": self.steering is not None, "resume": self.can_resume},
             "models": [{"ids": ids, "efforts": efforts} for efforts, ids in groups.items()],
         }
+
+    async def has_usage_command(self):
+        if self.commands_ready is None or not self.sid:
+            return False
+        # The first command list can arrive just before or after session/new returns.
+        try:
+            await asyncio.wait_for(self.commands_ready.wait(), 1)
+        except TimeoutError:
+            return False
+        sid, names = self.commands
+        return sid == self.sid and bool(names & {"usage", "/usage"})
 
     def tool_kind(self, call):
         # Permission requests may contain only the ID of a previously announced call.
@@ -301,7 +307,7 @@ class Session(acp.Client):
         previous = self.active_tools.get(key)
         if not key.strip() or (not previous and call.session_update != "tool_call" and not call.status):
             return
-        preview = tool_preview(call, kind, self.cwd)
+        preview = tool_preview(call, kind, self.cwd, self.adapter)
         if not preview and previous and previous[0] == name:
             preview = previous[1]
         done = call.status in ("completed", "failed")
@@ -318,6 +324,12 @@ class Session(acp.Client):
         self.sync_activity()
 
     async def session_update(self, session_id, update, **kw):
+        if self.commands_ready is not None and update.session_update == "available_commands_update":
+            if self.sid and session_id != self.sid:
+                return
+            self.commands = session_id, {cmd.name for cmd in update.available_commands}
+            self.commands_ready.set()
+            return
         if not self.sid or session_id != self.sid:
             return
         kind = update.session_update
@@ -365,7 +377,10 @@ class Session(acp.Client):
     @property
     def steer_target(self):
         task = self.prompt_task
-        if self.steering and task and not task.done() and not self.extra and self.proc.returncode is None:
+        if (
+            self.steering and task and not task.done()
+            and self.adapter.accepting and self.proc.returncode is None
+        ):
             return task
         return None
 
@@ -373,57 +388,11 @@ class Session(acp.Client):
         # A continuation reuses the session, not the prompt. Check again on the ACP loop.
         if target is None or target is not self.steer_target:
             return {"status": "unsupported", "error": "No steerable ACP turn. Use continue after completion."}
-        if self.steering == "antigravity":
-            # ponytail: one correction per prompt. The reply can outlive the original request.
-            async def send_if_active():
-                if target.done() or not self.steering or not self.sid:
-                    return None
-                return await self.conn.prompt(session_id=self.sid, prompt=[acp.text_block(message)])
-
-            extra = self.extra = asyncio.create_task(send_if_active())
-            await asyncio.sleep(0)  # Let the send check the turn before acknowledging submission.
-            if extra.done() and extra.result() is None:
-                return {"status": "not_injected", "error": "Antigravity turn ended before submission."}
-            return {"status": "submitted", "note": "Submitted to Antigravity; injection is not confirmed."}
         try:
             async with asyncio.timeout(4):
-                # The SDK adds the leading underscore to extension method names.
-                if self.steering == "kiro":
-                    reply = await self.conn.ext_method(
-                        "session/steer", {"sessionId": self.sid, "message": message}
-                    )
-                    mid = reply.get("messageId")
-                    if reply.get("queued") is True and isinstance(mid, str) and mid.strip():
-                        return {"status": "queued", "note": "Queued by Kiro, not confirmed as injected."}
-                else:
-                    reply = await self.conn.ext_method(
-                        "session/steering",
-                        {
-                            "sessionId": self.sid,
-                            "prompt": [{"type": "text", "text": message}],
-                            "_meta": {"steering": {"idleBehavior": "promptRequired"}},
-                        },
-                    )
-                    outcome = reply.get("outcome")
-                    if outcome == "injected":
-                        return {
-                            "status": "injected",
-                            "note": "The agent accepted the correction into the running turn.",
-                        }
-                    if outcome == "promptRequired":
-                        return {
-                            "status": "not_injected",
-                            "error": "Agent has no accepting turn. Use continue after completion.",
-                        }
-                    if outcome == "failed":
-                        return {"status": "failed", "error": "Agent rejected the correction."}
-                    if outcome == "startedNewTurn":
-                        self.auto_approve = False
-                        self.steering = None
-                        return {
-                            "status": "started_new_turn",
-                            "error": "Agent started another turn despite the idle guard. Do not resend.",
-                        }
+                receipt = await self.steering(self, target, message)
+                if receipt is not None:
+                    return receipt
         except acp.RequestError as exc:
             if exc.code == -32601:
                 self.steering = None
@@ -444,14 +413,7 @@ class Session(acp.Client):
         )
         try:
             result = await self.request(self.prompt_task)
-            if self.extra is not None:
-                second = await self.request(self.extra)
-                if (
-                    second is not None
-                    and result.stop_reason == "end_turn"
-                    and (second.usage or second.stop_reason != "end_turn")
-                ):
-                    result = second
+            result = await self.adapter.finish(self, result)
         finally:
             self.prompt_task = None
             self.in_prompt = self.auto_approve = False
@@ -459,10 +421,7 @@ class Session(acp.Client):
             if self.active_tools:
                 self.active_tools.clear()
                 self.sync_activity()
-            if self.extra is not None:
-                self.extra.cancel()
-                await asyncio.gather(self.extra, return_exceptions=True)
-                self.extra = None
+            await self.adapter.cleanup()
         answer = "".join(self.text).strip()
         if result.stop_reason != "end_turn" or not answer:
             raise ValueError(f"ACP stopped: {result.stop_reason} ({len(answer)} text characters)")

@@ -70,12 +70,15 @@ def local_terminal():
 async def discover(command, cwd):
     session = Session()
     try:
-        return await asyncio.wait_for(session.discover(command, cwd), 60)
+        result = await asyncio.wait_for(session.discover(command, cwd), 60)
+        # Keep the optional quota timeout separate from the model discovery budget.
+        result["quota"] = await session.adapter.quota(session, session.quota_advertised)
+        return result
     finally:
         await session.close()
 
 
-def claim_session(state, identity, selected):
+def claim_session(state, identity, selected, *, worktree=None, legacy=None):
     # ponytail: serialize only the read-and-invalidate, never the ACP turn.
     state.data_dir.mkdir(parents=True, exist_ok=True)
     with (state.data_dir / "continue.lock").open("a+b") as lock:
@@ -88,11 +91,20 @@ def claim_session(state, identity, selected):
             import fcntl
 
             fcntl.flock(lock, fcntl.LOCK_EX)
-        saved = state.get(identity)
+        saved = state.get(identity, ...)
+        if saved is ... and legacy is not None:
+            # v5.2 bound even a transient parent cwd to the digest. Only migrate an exact match.
+            identity, cwd = legacy
+            saved = state.get(identity)
+            if isinstance(saved, dict) and "cwd" not in saved:
+                saved = {**saved, "cwd": os.path.realpath(cwd)}
         if not isinstance(saved, dict) or not all(
-            isinstance(saved.get(k), str) and saved[k].strip() for k in ("sid", "model")
+            isinstance(saved.get(k), str) and saved[k].strip() for k in ("sid", "model", "cwd")
         ):
             raise BridgeError("No matching resumable ACP session; start a new delegation")
+        cwd = saved["cwd"]
+        if not os.path.isdir(cwd) or os.path.realpath(cwd) != cwd or (worktree and cwd != worktree):
+            raise BridgeError("Original ACP workspace unavailable; no prompt sent")
         model, _ = split_selection(selected, [saved["model"]])
         if model not in ("default", saved["model"]):
             raise BridgeError("Saved ACP model does not match this route")
@@ -187,7 +199,7 @@ class Bridge(DelegationProvider):
             return {"option": {"type": "string", "enum": names, "description": description}}
         description += (
             f". For {', '.join(clients)}, also accept client/model or client/model@reasoning. "
-            "Use acp_discover(client) for exact model IDs and reasoning efforts; do not guess."
+            "Use acp_discover(client) for quota, exact model IDs and reasoning efforts; do not guess."
         )
         return {"option": {"type": "string", "description": description}}
 
@@ -292,6 +304,7 @@ class Bridge(DelegationProvider):
         if "models" in spec:
             result = {
                 "default": None,
+                "quota": None,
                 "capabilities": {"steer": None, "resume": None},
                 "models": [{"ids": spec["models"] or ["default"], "efforts": None}],
             }
@@ -344,6 +357,7 @@ class Bridge(DelegationProvider):
             is_first_turn,
             origin,
             ctx.state,
+            cwd if worktree else None,
         )
         with self.lock:
             self.turns[child] = (turn_id, parent_session_id, turn)
@@ -423,17 +437,20 @@ class Bridge(DelegationProvider):
             self.closing[key].add_done_callback(lambda _: self.closing.pop(key, None))
 
     async def run(self, child, key, model, turn):
-        task_id, expected, cwd, text, first, owner, state = turn
+        task_id, expected, cwd, text, first, owner, state, worktree = turn
         alias, _, selected = model.partition("/")
         if model != expected or not self.valid_route(model):
             raise BridgeError("Invalid ACP route; expected configured alias/model")
         if not cwd or not isinstance(text, str) or not text.strip():
             raise BridgeError("ACP requires a local workspace and a nonempty text task")
         spec = self.agents[alias]
-        # Bind the saved session to the same child, owner, route, workspace and launcher.
-        # Store a digest, not the command line, prompt or conversation.
-        binding = [key, task_id, owner, model, cwd, spec["command"]]
-        identity = hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+        # Only an isolated worktree is an identity boundary. An inherited parent cwd can drift.
+        def session_key(workspace):
+            binding = [key, task_id, owner, model, workspace, spec["command"]]
+            return hashlib.sha256(json.dumps(binding).encode()).hexdigest()
+
+        identity = session_key({"worktree": worktree})
         if key in self.closing:
             await asyncio.shield(self.closing[key])
         session = self.sessions.get(key)
@@ -443,12 +460,21 @@ class Bridge(DelegationProvider):
 
         if not first and (not session or session.checkpoint is not None):
             try:
-                saved = claim_session(state, identity, selected)
+                saved = claim_session(
+                    state, identity, selected, worktree=worktree, legacy=(session_key(cwd), cwd)
+                )
             except BridgeError:
                 raise
             except (OSError, RuntimeError, ValueError) as exc:
                 raise BridgeError("Cannot verify ACP continuation state; no prompt sent") from exc
 
+        if saved:
+            cwd = saved["cwd"]
+        elif session:
+            if not os.path.isdir(session.cwd) or os.path.realpath(session.cwd) != session.cwd:
+                raise BridgeError("Original ACP workspace unavailable; no prompt sent")
+        else:
+            cwd = os.path.realpath(cwd)
         if session:
             session.timer.cancel()
             if session.proc.returncode is not None or session.checkpoint != saved:
@@ -478,7 +504,10 @@ class Bridge(DelegationProvider):
                 raise BridgeError("ACP cancelled")
             if session.can_resume and session.model:
                 try:
-                    record = {"sid": session.sid, "model": session.model, "revision": secrets.token_hex(16)}
+                    record = {
+                        "sid": session.sid, "model": session.model, "cwd": session.cwd,
+                        "revision": secrets.token_hex(16),
+                    }
                     state.set(identity, record)
                     session.checkpoint = record
                 except (OSError, RuntimeError, ValueError) as exc:
@@ -565,7 +594,8 @@ def register(ctx):
             "name": "acp_discover",
             "description": (
                 "List one ACP client's model IDs grouped by reasoning efforts, default and steer/resume "
-                "support. Starts a temporary session without prompting unless models are static. "
+                "support, plus account quota when available. Dynamic clients start a temporary session; "
+                "clients that advertise /usage but not quota/status may receive that command. "
                 "Null means unknown; [] means no effort selector. Use only routes allowed by delegate_task."
             ),
             "parameters": {

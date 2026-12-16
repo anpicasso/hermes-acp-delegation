@@ -66,13 +66,20 @@ Use **`acp`** if the parent should discover models and choose a reasoning effort
 
 Select **one** `delegation.backend` per profile. After changing backends, commands or routes, restart the delegating process and start a fresh chat (`/new`): an existing chat can keep its earlier tool schema. Merge the YAML examples into existing sections rather than adding duplicate keys.
 
-### Discover models and reasoning efforts (`acp` only)
+### Discover models, reasoning efforts and quota (`acp` only)
 
 Set `delegation.backend: acp` and enable the `delegation` toolset. With no `routes` block, every configured alias is dynamic. With explicit routes, only entries such as `codex: codex/default` enable discovery and dynamic selection for that client. A fixed menu, the `default` backend and `model_map` do not register the tool.
 
 Call `acp_discover` with `{"client":"codex"}` to inspect just that configured client. The tool reports the initial `default`, `capabilities.steer` and `capabilities.resume`, and `models` grouped by identical `efforts`. Each group contains `ids` and the exact effort values those IDs offer. `[]` means no selectable effort; `null` means unknown. Steering support is not a guarantee that a particular turn is accepting corrections: check `list` first.
 
-Discovery opens a temporary local ACP session **without sending a prompt**. It selects models in turn because ACP can change the available `thought_level` values with the model. This can start the agent's own MCPs and change agent-side state. To skip launching it for discovery, set `models: ["my-model"]` alongside `command`, or `models: []` for default only. Static lists are hints, not access policies; capabilities and efforts remain unknown. Building tool schemas never starts agents.
+Discovery opens a temporary local ACP session. It selects models in turn because ACP can change the available `thought_level` values with the model. This can start the agent's own MCPs and change agent-side state. To skip launching it for discovery, set `models: ["my-model"]` alongside `command`, or `models: []` for default only. Static lists are hints, not access policies; capabilities, efforts and quota remain unknown. Building tool schemas never starts agents.
+
+**Account quota** is separate from turn tokens and context usage. `quota.pools` contains the reported pools and their `meters`, not an estimate or a sum across plans. Read `usedPercent` as consumed and `remainingPercent` as left. Counters, `window` and `resetsAt` are optional. `quota: null` means unavailable, **not zero**. Discovery does not change routes or retry a task based on these numbers.
+
+- An advertised [`quota/status`](https://agentclientprotocol.com/rfds/quotas-and-limits) takes precedence (tested with Codex and Claude). The pinned SDK lacks a typed method, so the plugin uses the same connection's JSON-RPC request API.
+- Otherwise, any client advertising `usage` or `/usage` for the temporary session can receive the literal `/usage` command once, with approvals disabled. Replies are not standardized. The plugin accepts JSON with quota `pools` or explicit daily, weekly or monthly limit percentages such as `Weekly Limit Remaining: 87%` (tested with Antigravity). It never returns the raw text.
+- If neither is advertised, only Kiro has a custom fallback: `_kiro/account/getUsage` for credit usage, limit and billing reset, without combining bonus or add-on credits. Other clients return `quota: null` (including OpenCode and Code Puppy in testing).
+- A failed, timed-out or unrecognized response returns `quota: null` without trying another method or interrupting model discovery.
 
 Routes use `client/model@reasoning`. Omit `@reasoning` to leave effort to the agent. Use `client/default` to keep its initial model. Only the first slash separates the alias, so IDs may include `/` or `:`. Exact model IDs take precedence over splitting the last `@`. The plugin selects the model first, then checks the effort against the updated ACP options. Unknown or unconfirmed selections fail before sending the task.
 
@@ -235,7 +242,7 @@ During startup or when neither the shared extension nor a fallback is available,
 
 The plugin asks for [`session/close`](https://agentclientprotocol.com/protocol/v1/session-setup) when advertised, including after discovery, idle expiry, interruption, plugin unload and normal shutdown. It releases the process even if close fails. A successful turn alone does not close the session.
 
-After a successful turn, `acp-delegation` saves the ACP session ID, original model and a revision in profile-scoped `ctx.state` if the agent advertises `session/resume` and reports a model. The key binds the child and task to the parent conversation (including compression), route, workspace and launcher. No prompt, tool output or transcript is stored here. Hermes and the agent can still keep their own history.
+After a successful turn, `acp-delegation` saves the ACP session ID, original model, original working directory and a revision in profile-scoped `ctx.state` if the agent advertises `session/resume` and reports a model. The key binds the child and task to the parent conversation (including compression), route, isolated worktree (if any) and launcher. Changing the parent terminal's directory does not move the child. Both live and cold continuations use the first turn's directory. Older 5.2.0 records need the original directory for their first resume. No prompt, tool output or transcript is stored here. Hermes and the agent can still keep their own history.
 
 Only one process can claim a saved revision. If another process advanced the session, the plugin discards the stale copy and resumes the latest one. An unreadable or invalidated record blocks continuation. A session that could never be saved can still continue in its original live process.
 
@@ -262,6 +269,12 @@ Hermes can [ask the originating chat](https://hermes-agent.nousresearch.com/docs
 - [Advanced Delegation 1.2.1](https://github.com/NousResearch/hermes-official-plugins/blob/main/advanced-delegation/model_map.py) routes tasks, not permissions. It drops `yolo` and arbitrary `request_overrides` from `options`. Hermes' `delegation.subagent_auto_approve` controls native command approvals in CLI workers, not ACP requests.
 
 A future integration could forward requests to the originating session if Hermes adds a public approval callback and the active backend passes through trusted policy. Until then, use separate aliases for different policies. The model cannot enable YOLO in `delegate_task`.
+
+## Adding a client customization
+
+Standard ACP agents only need a configured command. For client-specific behavior, subclass `Adapter` in `plugin/custom/<client>.py` and add the class to `ADAPTERS` in `plugin/custom/__init__.py`. Its `detect(hello, command)` class method returns a fresh instance for a matching handshake, or `None` to try the next adapter. A user-defined route alias is not proof of client identity.
+
+Override only what differs. For example, `command(args)` can read a different input field while `Session` still filters previews and enforces permissions. Advertised shared steering and quota take precedence over `fallback_steer` and `fallback_quota` without disabling other customizations. See the example adapter in `test_sessions.py`.
 
 ## Checks
 
