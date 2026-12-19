@@ -4,7 +4,6 @@ import asyncio
 import os
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 from acp import start_tool_call, update_tool_call
 from acp.schema import AgentPlanUpdate, PermissionOption, PlanEntry, ToolCallUpdate
@@ -64,9 +63,7 @@ async def check(home):
     await session.session_update("current", update_tool_call("file", kind="switch_mode"))
     assert (await decide(once, key="file")).outcome == "cancelled"
     previews = []
-    session.child = SimpleNamespace(
-        tool_progress_callback=lambda event, name, preview, _: previews.append(preview)
-    )
+    session.progress = lambda event, name, preview, _: previews.append(preview)
     plan = AgentPlanUpdate(
         session_update="plan",
         entries=[
@@ -87,9 +84,7 @@ async def check(home):
 async def check_activity(session):
     events = []
     session.in_prompt = True
-    session.child = SimpleNamespace(
-        _current_tool=None, tool_progress_callback=lambda *a, **kw: events.append((a, kw))
-    )
+    session.progress = lambda *a, **kw: events.append((a, kw))
     edit = start_tool_call("a", "private title", kind="edit", raw_input={"content": "private patch"})
     await session.session_update("other", edit)
     assert not events and session.activity == (None, None)
@@ -101,13 +96,13 @@ async def check_activity(session):
     await session.session_update("current", update_tool_call("b", status="in_progress"))
     assert session.activity == ("acp.execute", "git status --short")
     assert sum(args[0] == "tool.started" for args, _ in events) == 2
-    assert session.child._current_tool == "acp.execute" and events[-1][0][2] == "git status --short"
+    assert events[-1][0][2] == "git status --short"
     failed = update_tool_call("b", status="failed", raw_output="private error")
     await session.session_update("current", failed)
-    assert events[-1][1]["is_error"] and session.child._current_tool == "acp.edit"
+    assert events[-1][1]["is_error"]
     assert session.activity == ("acp.edit", "src/main.py")
     await session.session_update("current", update_tool_call("a", status="completed"))
-    assert events[-1][1]["result"] == "src/main.py" and session.child._current_tool is None
+    assert events[-1][1]["result"] == "src/main.py"
     await session.session_update("current", update_tool_call("a", raw_output="private output"))
     assert session.activity == (None, None) and len(events) == 5
     for kind, args, expected in (
@@ -133,7 +128,7 @@ async def check_activity(session):
         await session.session_update("current", update_tool_call("c", status="completed"))
     assert "private" not in str(events)
     session.in_prompt = False
-    session.child = None
+    session.progress = None
 
 
 if __name__ == "__main__":

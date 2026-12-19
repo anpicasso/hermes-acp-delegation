@@ -499,7 +499,7 @@ class Bridge(DelegationProvider):
             session.identity = identity
             session.checkpoint = saved
         session.running = asyncio.current_task()
-        session.child = child
+        session.progress = getattr(child, "tool_progress_callback", None)
         try:
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
@@ -508,9 +508,6 @@ class Bridge(DelegationProvider):
                 await asyncio.wait_for(session.open(spec["command"], cwd, selected, **resume), 60)
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
-            if session.resolved_model:
-                route = getattr(child, "_delegate_route", None) or {}
-                child._delegate_route = {**route, "resolved_model": session.resolved_model}
             with self.lock:
                 if task_id in self.active:
                     self.active[task_id] = (self.active[task_id][0], session)
@@ -534,7 +531,7 @@ class Bridge(DelegationProvider):
             await self.drop(key)
             raise
         finally:
-            session.running = session.child = None
+            session.running = session.progress = None
 
     def control_target(self, key, session_id):
         with self.lock:

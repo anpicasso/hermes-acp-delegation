@@ -88,7 +88,7 @@ os.chdir(cwd)
 
 import acp
 from agent.delegation_registry import get_active_provider
-from agent.subagents.child_run import _child_activity_fingerprint, _ChildRun
+from agent.subagents.child_run import _ChildRun
 from agent.subagents.registry import _active_subagents
 from agent.subagents.routes import resolve_task_routes
 from agent.subagents.spawn import delegate_task
@@ -301,7 +301,7 @@ def exercise(alias, sent, started, cancelled, caps):
             assert row["resolved_model"] == "m1" and row["accepting_steer"], row
             assert row["current_tool"] == "acp.read" and row["tool_preview"] == "test.txt", row
             agent = _active_subagents[child]["agent"]
-            assert _child_activity_fingerprint(agent)[1] == "acp.read"
+            assert agent.get_activity_summary()["current_tool"] is None
             assert "acp.read(test.txt)" in Path(row["live_transcript"]).read_text()
             other = bridge.controls(
                 "delegate_task",
@@ -310,7 +310,7 @@ def exercise(alias, sent, started, cancelled, caps):
                 lambda _: json.dumps({"subagents": [{"subagent_id": child}]}),
             )
             assert "tool_preview" not in other and "resolved_model" not in other
-            print("PASS before steer: list and trace show acp.read(test.txt); native monitor shows acp.read")
+            print("PASS list and trace show acp.read(test.txt) without changing native tool state")
             marker = secrets.token_hex(12)
             args = {"action": "steer", "subagent_id": child, "message": marker}
             denied = bridge.controls("delegate_task", args, "other-session", lambda _: "{}")
@@ -330,8 +330,7 @@ def exercise(alias, sent, started, cancelled, caps):
     assert "acp." in trace, trace[:550]
     assert "missed_steer" not in entry
     if len(sys.argv) < 3:
-        assert entry["route"]["resolved_model"] == "m1" and entry["route"]["model"] == route, entry
-        assert _child_activity_fingerprint(agent)[1] is None
+        assert entry["route"]["model"] == route and "resolved_model" not in entry["route"], entry
         assert marker in entry["summary"]
         print("PASS live steering, owner check, timeout without replay and receipt in original turn")
     assert sent[0] == ("initialize", {"protocolVersion": 1}), sent[0]
@@ -442,14 +441,17 @@ def check_parallel():
         for row in reversed(rows):
             command = "git status --short" if row["goal"] == goals[0] else "pytest -q"
             assert row["current_tool"] == "acp.execute" and row["tool_preview"] == command, row
-            trace = Path(row["live_transcript"]).read_text()
-            assert command in trace and trace.count("-> acp.execute(") == 1, trace
+            assert row["resolved_model"] == "m1", row
             reply = control("steer", subagent_id=row["subagent_id"], message=markers[row["goal"]])
             assert reply["status"] == "injected", reply
         entries = job.result()["results"]
+        # Hermes can buffer text from late tool updates until the turn ends.
+        for row in rows:
+            trace = Path(row["live_transcript"]).read_text()
+            assert row["tool_preview"] in trace and trace.count("-> acp.execute(") == 1, trace
         expected = "test/m1@max" if advanced else "test/default"
         for entry in entries:
-            assert entry["route"]["model"] == expected and entry["route"]["resolved_model"] == "m1", entry
+            assert entry["route"]["model"] == expected and "resolved_model" not in entry["route"], entry
         assert [entry["summary"] for entry in entries] == ["m1:" + markers[goal] for goal in goals], entries
     print("PASS concurrent ACP children with identical remote IDs: isolated command previews and corrections")
 

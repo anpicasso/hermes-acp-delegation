@@ -236,16 +236,15 @@ async def check_steering(home):
             target = session.steer_target
             assert target is not None
             if mode == "extension":
-                session.child = SimpleNamespace(_current_tool=None, tool_progress_callback=None)
                 call = acp.start_read_tool_call("open", "Read", "unfinished.txt")
                 await session.session_update("test", call)
-                assert session.child._current_tool == "acp.read"
+                assert session.activity == ("acp.read", "unfinished.txt")
                 assert (await session.steer(target, "idle"))["status"] == "not_injected"
                 assert (await session.steer(target, "missing"))["status"] == "unsupported"
                 assert session.steer_target is None
                 job.cancel()
                 await asyncio.gather(job, return_exceptions=True)
-                assert session.child._current_tool is None and session.activity == (None, None)
+                assert session.activity == (None, None) and not session.active_tools
                 continue
             if mode == "kiro":
                 assert (await session.steer(target, "invalid receipt"))["status"] == "unknown"

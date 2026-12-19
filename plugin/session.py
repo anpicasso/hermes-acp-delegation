@@ -95,7 +95,7 @@ class Session(acp.Client):
         self.stderr_tail = b""
         self.stopping = False
         self.identity = None
-        self.sid = self.child = self.running = self.timer = self.cwd = None
+        self.sid = self.progress = self.running = self.timer = self.cwd = None
         self.adapter = Adapter()
         self.steering = self.prompt_task = None
         self.text = []
@@ -340,25 +340,12 @@ class Session(acp.Client):
             self.tool_kinds[key] = None  # Conflicting kinds stay ambiguous for the whole turn.
         return self.tool_kinds.get(key)
 
-    def emit(self, event, name=None, preview=None, *, flush=False, **kw):
-        callback = getattr(self.child, "tool_progress_callback", None)
-        if callback:
+    def emit(self, event, name=None, preview=None, **kw):
+        if self.progress:
             try:
-                callback(event, name, preview, None, **kw)
-                if flush and callable(getattr(callback, "_flush", None)):
-                    callback._flush()
+                self.progress(event, name, preview, None, **kw)
             except Exception:  # noqa: BLE001 - trace failures must not interrupt the agent
                 log.warning("Hermes progress callback failed")
-
-    def sync_activity(self):
-        # Publish one immutable snapshot for list readers outside the ACP loop.
-        previous = self.activity[0]
-        self.activity = next(reversed(self.active_tools.values()), (None, None))
-        # Hermes has no public setter. Mirror only the category on our own child, never the preview.
-        if self.child is not None and getattr(self.child, "_current_tool", ...) == previous:
-            with suppress(AttributeError, TypeError):
-                self.child._current_tool = self.activity[0]
-                self.child._touch_activity(self.activity[0] or "ACP turn", persist=False)
 
     def tool_update(self, call):
         key = call.tool_call_id
@@ -375,13 +362,14 @@ class Session(acp.Client):
             self.emit("tool.started", name, preview or call.status or "started")
         elif previous and preview and preview != previous[1] and not done:
             # Some adapters send the input after a bare pending event. Don't count a second tool.
-            self.emit("subagent.text", preview=f" [{name}: {preview}] ", flush=True)
+            self.emit("subagent.text", preview=f" [{name}: {preview}] ")
         if done:
             self.active_tools.pop(key, None)
             self.emit("tool.completed", name, result=preview or call.status, is_error=call.status == "failed")
         else:
             self.active_tools[key] = (name, preview)
-        self.sync_activity()
+        # Publish one immutable snapshot for list readers outside the ACP loop.
+        self.activity = next(reversed(self.active_tools.values()), (None, None))
 
     async def session_update(self, session_id, update, **kw):
         if self.commands_ready is not None and update.session_update == "available_commands_update":
@@ -478,9 +466,8 @@ class Session(acp.Client):
             self.prompt_task = None
             self.in_prompt = self.auto_approve = False
             self.tool_kinds.clear()
-            if self.active_tools:
-                self.active_tools.clear()
-                self.sync_activity()
+            self.active_tools.clear()
+            self.activity = (None, None)
             await self.adapter.cleanup()
         answer = "".join(self.text).strip()
         if result.stop_reason != "end_turn" or not answer:
