@@ -363,6 +363,8 @@ class Session(acp.Client):
         elif previous and preview and preview != previous[1] and not done:
             # Some adapters send the input after a bare pending event. Don't count a second tool.
             self.emit("subagent.text", preview=f" [{name}: {preview}] ")
+        elif previous and not done and call.content:
+            self.emit("acp.tool_update")
         if done:
             self.active_tools.pop(key, None)
             self.emit("tool.completed", name, result=preview or call.status, is_error=call.status == "failed")
@@ -391,7 +393,10 @@ class Session(acp.Client):
             return
         if kind == "agent_message_chunk" and update.content.type == "text":
             self.text.append(update.content.text)
-            self.emit("subagent.text", preview=update.content.text)
+            if update.content.text:
+                self.emit("acp.message", preview=update.content.text)
+        elif kind == "agent_thought_chunk" and update.content.type == "text" and update.content.text:
+            self.emit("acp.thinking")  # Liveness only. Never forward private reasoning.
         elif kind in ("tool_call", "tool_call_update"):
             self.tool_update(update)
         elif kind == "plan":
@@ -434,7 +439,7 @@ class Session(acp.Client):
 
     async def steer(self, target, message):
         # A continuation reuses the session, not the prompt. Check again on the ACP loop.
-        if target is None or target is not self.steer_target:
+        if target is None or target is not self.steer_target or self.steering is None:
             return {"status": "unsupported", "error": "No steerable ACP turn. Use continue after completion."}
         try:
             async with asyncio.timeout(4):

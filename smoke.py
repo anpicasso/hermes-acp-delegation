@@ -44,13 +44,18 @@ options: list[dict[str, Any]] = [
         "description": "Read a test fixture",
         "api_mode": "acp_delegation",
         "base_url": "acp-delegation://local/v1",
-        "api_key": "unused-local-acp",
+        "provider": "acp-delegation-" + model.partition("/")[0],
         "model": model,
         "fallback_providers": [],
     }
     for model in routes
 ]
 selected = {o["name"]: agents[o["name"]] for o in options}
+mapped = options.copy()
+if advanced and len(sys.argv) < 3:
+    legacy = {**options[0], "name": "legacy", "api_key": "unused-local-acp"}
+    del legacy["provider"]
+    mapped.append(legacy)
 (home / "config.yaml").write_text(
     yaml.safe_dump(
         {
@@ -63,7 +68,7 @@ selected = {o["name"]: agents[o["name"]] for o in options}
                 "backend": "model_map" if advanced else "acp",
                 "gateway_mode": "inline",
                 "max_iterations": 2,
-                "backends": {"model_map": {"options": options}} if advanced else {},
+                "backends": {"model_map": {"options": mapped}} if advanced else {},
             },
         }
     )
@@ -103,7 +108,11 @@ from tools.registry import registry
 
 manager = get_plugin_manager()
 manager.discover_and_load()
-assert get_provider_profile("acp-delegation") is None
+for option in options:
+    profile = get_provider_profile(option["provider"])
+    assert profile is not None and profile.hidden and profile.supports_streaming
+    with patch("hermes_cli.auth.read_credential_pool", return_value=[{}]):
+        assert not profile.listed() and not profile.supports_model_listing
 bridge: Any = get_active_provider({"backend": "acp"})
 assert bridge, [p for p in manager.list_plugins() if p.get("name", "").startswith("acp-")]
 
@@ -131,7 +140,7 @@ tool = next(t["function"] for t in parent.tools if t["function"]["name"] == "del
 task = tool["parameters"]["properties"]["tasks"]["items"]
 option_schema = task["properties"]["option"]
 if advanced:
-    assert set(option_schema["enum"]) == set(selected), task
+    assert set(option_schema["enum"]) == {o["name"] for o in mapped}, task
 else:
     assert "enum" not in option_schema and "acp_discover" in option_schema["description"]
 assert "option" not in task.get("required", []), task
@@ -197,6 +206,7 @@ assert native.creds.get("model") == (None if advanced else "gpt-5-mini"), native
 assert external.creds.get("model") == routes[0] and external.routing_cfg["api_mode"] == "acp_delegation"
 assert native.routing_cfg.get("fallback_providers") == cfg["fallback_providers"]
 assert external.routing_cfg.get("fallback_providers") == []
+assert external.creds["provider"] == options[0]["provider"]
 print("PASS mixed native/ACP routes and unknown option rejection", cfg["backend"])
 
 
@@ -247,7 +257,8 @@ def check(alias):
             assert sum(m == "initialize" for m, _ in sent) == sum(m == "session/prompt" for m, _ in sent) == 1
             print("PASS process exit after prompt: transport failure without replay or stderr disclosure")
             sent.clear()
-            spec = get_active_provider({"backend": "acp"}).agents[alias]
+            current: Any = get_active_provider({"backend": "acp"})
+            spec = current.agents[alias]
             with patch.dict(spec, command=[*spec["command"][:-1], "fatal"]):
                 failed = run(tasks=[{"option": alias, "goal": "must not reach the peer"}])["results"][0]
             assert failed["status"] == "failed" and "no prompt sent" in str(failed), failed
@@ -424,6 +435,31 @@ def exercise(alias, sent, started, cancelled, caps):
     print(alias, "PASS stop, session/cancel sent, no replay", flush=True)
 
 
+def check_progress():
+    from agent.subagents import child_run
+
+    # Accelerate only the child's watchdog. The peer emits tool updates, no text until the end.
+    with patch.object(child_run, "_HEARTBEAT_INTERVAL", 0.15):
+        active = run(tasks=[{"option": "test", "goal": "Read progress fixtures"}])["results"][0]
+        assert active["status"] == "completed" and active["summary"] == f"m1:{sum(range(40))}", active
+        trace = Path(active["live_transcript"]).read_text()
+        assert trace.count("-> acp.read(") == 40 and active["summary"] * 2 not in trace, trace[-500:]
+        silent = run(tasks=[{"option": "test", "goal": "Reply only OK. No tools."}])["results"][0]
+        assert silent["status"] == "timeout" and "heartbeat stale threshold" in silent["error"], silent
+    print("PASS 40 ACP reads keep the child alive; silent peer times out under accelerated watchdog")
+    profile = get_provider_profile("acp-delegation-test")
+    assert profile is not None
+    with patch.object(profile, "supports_streaming", False):
+        plain = run(tasks=[{"option": "test", "goal": "nonstream"}])["results"][0]
+        assert plain["status"] == "completed" and plain["summary"] == "m1:nonstream", plain
+    print("PASS non-streaming fallback")
+    if advanced:
+        old = run(tasks=[{"option": "legacy", "goal": "effort"}])["results"][0]
+        assert old["status"] == "completed" and old["summary"] == "m1:max", old
+        assert old["route"]["provider"] == "custom", old
+        print("PASS unchanged legacy model_map route uses local ACP")
+
+
 def check_parallel():
     # Both peers deliberately return the same ACP session ID in different processes.
     goals = ["wait for correction A", "wait for correction B"]
@@ -461,6 +497,7 @@ try:
         check(option["name"])
     if len(sys.argv) < 3:
         check_parallel()
+        check_progress()
 finally:
     parent.close()
     db.close()

@@ -5,7 +5,9 @@ Delegate complete tasks to external [ACP v1](https://agentclientprotocol.com/pro
 - **Hermes** starts and tracks the child, delivers its brief, shows progress and returns the result.
 - **The external agent** runs the entire tool loop with its own instructions, credentials, tools, permissions and MCP servers. Its ACP mode may load different settings than its interactive CLI. Hermes does not export its tools or MCP servers.
 
-`acp-delegation` is one standalone plugin, not a model provider. No extra Hermes profiles, daemon, `/model` entries or separate control plugin. Use the [included backend](#native-and-acp-tasks-together) or let [Advanced Delegation](#advanced-delegation) select routes instead.
+`acp-delegation` is one standalone plugin. It registers a hidden [streaming transport profile](https://hermes-agent.nousresearch.com/docs/developer-guide/model-provider-plugin#external-process-acp-providers) per trusted alias, not a general-purpose model. No extra Hermes profiles, daemon or control plugin. Use the [included backend](#native-and-acp-tasks-together) or let [Advanced Delegation](#advanced-delegation) select routes instead.
+
+The transport profiles stay out of the interactive `hermes model` and `/model` pickers. The text-only `/model` fallback can still show their names with no models.
 
 ## Install
 
@@ -16,6 +18,8 @@ hermes plugins install anpicasso/hermes-acp-delegation/plugin --enable
 ```
 
 Requires a **local** terminal backend and `plugins.isolation: in_process`. The plugin needs the active child for progress and cancellation. It does not work in the separate plugin host (`host`). Isolation is a profile-wide setting: review your other plugins before changing it.
+
+**Upgrading from v6.0.0:** `backend: acp` needs no YAML changes. For each fixed ACP route (including `model_map` options and `/review`), replace `api_key: unused-local-acp` with `provider: acp-delegation-<alias>`, where `<alias>` is the part of `model` before the first `/`. Keep `api_mode` and `base_url`. For example, `deep` targeting `codex/default` uses `provider: acp-delegation-codex`, not `acp-delegation-deep`. Finish existing jobs before switching: Hermes pins the provider for continuations. Restart the delegating process and open a new chat. Unchanged placeholder-key routes still work over local ACP but do not get streaming liveness.
 
 **Upgrading from 0.3.x:** finish running jobs first. Disable both `acp-bridge` and `acp-bridge-controls`, install the single plugin above and move `plugins.entries.acp-bridge.settings.agents` to `plugins.entries.acp-delegation.settings.agents`. Replace old `provider: acp-bridge` routes with one of the examples below. Restart the delegating processes and start new tasks; the old plugin's session records are not migrated. `yolo` defaults to `false` (it was `true` in 0.3.0).
 
@@ -131,7 +135,7 @@ delegation:
   model: pup/default
   api_mode: acp_delegation
   base_url: acp-delegation://local/v1
-  api_key: unused-local-acp
+  provider: acp-delegation-pup
   fallback_providers: []
 ```
 
@@ -145,10 +149,10 @@ auxiliary:
     model: claude/default
     api_mode: acp_delegation
     base_url: acp-delegation://local/v1
-    api_key: unused-local-acp
+    provider: acp-delegation-claude
 ```
 
-The `api_mode` and non-HTTP `base_url` identify the local route. Copy both exactly, omit `provider` on this route and keep the placeholder `api_key`; it is not a credential. The plugin accepts only a fresh turn belonging to a running local Hermes child. `/review` creates one; direct auxiliary requests such as compression, vision and title generation do not. Do not configure ACP as your main model or a general inference endpoint.
+The `provider` selects the alias's local client. Keep `api_mode` and the non-HTTP `base_url` exactly as shown. Do not add an API key. The plugin accepts only a fresh turn belonging to a running local Hermes child. `/review` creates one; direct auxiliary requests such as compression, vision and title generation do not. Do not configure ACP as your main model or a general inference endpoint.
 
 ## Advanced Delegation
 
@@ -187,14 +191,14 @@ delegation:
           model: codex/gpt-6.3-astra@max
           api_mode: acp_delegation
           base_url: acp-delegation://local/v1
-          api_key: unused-local-acp
+          provider: acp-delegation-codex
           fallback_providers: []
         - name: quick
           description: Check a small diff with Claude Haiku.
           model: claude/haiku
           api_mode: acp_delegation
           base_url: acp-delegation://local/v1
-          api_key: unused-local-acp
+          provider: acp-delegation-claude
           fallback_providers: []
 ```
 
@@ -207,7 +211,7 @@ delegation:
 `deep` → `codex/gpt-6.3-astra@max` → launch the `codex` command, select `gpt-6.3-astra`, then set `max` before sending the brief. `quick` → `claude/haiku` leaves effort to Claude. Neither `codex` nor the raw route is an option name in this example.
 
 - For a second effort on the same model, add another named entry with a different `model` suffix. The suffix belongs in **`model`**, not `name`, `command` or Hermes' `reasoning_effort`. Reuse the same agent command. Do not duplicate the options in `backends.acp.routes`.
-- Keep `api_mode`, `base_url` and the placeholder `api_key` exactly as shown. Do not add a `provider` to an ACP option. The URL selects local stdio, not HTTP. Keep `fallback_providers: []` to avoid repeating a task that may have already changed files.
+- Use `provider: acp-delegation-<alias>` with the matching model prefix. Do **not** retain the old placeholder `api_key`: an explicit key makes Hermes use the non-streaming `custom` route instead. The URL selects local stdio, not HTTP. Keep `fallback_providers: []` to avoid repeating a task that may have already changed files.
 - With no `option`, `model_map` uses its own `default` if set, otherwise the parent's route. Unlike `acp`, it ignores classic `delegation.provider` and `delegation.model` pins. To keep a specific native default, add a normal Hermes option and set `delegation.backends.model_map.default` to its name.
 
 **Quick check:** in this example `delegate_task` should offer `deep` and `quick` only. If you still see dynamic client routes, check `delegation.backend` and start a new session. If a selection fails, verify the exact model and effort in the agent's ACP mode; a model offered in an interactive CLI may not be available over ACP.
@@ -218,11 +222,11 @@ delegation:
 - **Model (v6 change):** `route.model` remains the original route for `continue`. If you used `route.resolved_model` in v5.3.1, read `resolved_model` from the owning session's `delegate_task` → `list` while the task runs instead. The bridge no longer adds fields to the final Hermes route.
 - **Failures:** only launch and `initialize` can retry once (temporary resource error, timeout or exit code 75), within the original startup budget. No session request is replayed. If the process dies after submission, check for side effects before starting another task. A transport failure is not an HTTP 400.
 - **Diagnostics:** the plugin keeps the last 4 KiB of stderr in memory. If the process exits unexpectedly during a request, it logs a redacted excerpt locally, never in the task result. Redaction is best effort; treat local logs as sensitive.
-- **List and trace:** `delegate_task` → `list` reports `protocol: acp/1` and `accepting_steer`. The owning session also sees `current_tool` and `tool_preview` for the most recently started tool still active, e.g. `acp.edit` with `src/main.py` or `acp.execute` with `git status --short`. The bridge sends tool events, agent text and context usage through the progress callback. Hermes can buffer late previews until the next tool or the end of the turn. Turn token counts are returned when available.
+- **List and trace:** `delegate_task` → `list` reports `protocol: acp/1` and `accepting_steer`. The owning session also sees `current_tool` and `tool_preview` for the most recently started tool still active, e.g. `acp.edit` with `src/main.py` or `acp.execute` with `git status --short`. The bridge reports tools, plans and usage through the progress callback. Assistant text streams once, without duplicating it in the callback. Hermes can buffer late previews until the next tool or the end of the turn. Turn token counts are returned when available.
 - **Preview limits:** the agent must send [tool updates](https://agentclientprotocol.com/protocol/v1/tool-calls). Previews use the first file location or a structured input path, or show the executable and selected subcommands and flags. `…` indicates omitted arguments. Previews are redacted and capped at 120 characters; missing details are `null`. Tool events do not forward raw payloads, diffs or output. Treat paths, previews and agent text as sensitive, untrusted data. This is observation, not a pause for approval: `steer` may arrive after an action.
 - **Plans:** when the agent sends a [plan](https://agentclientprotocol.com/protocol/v1/agent-plan), the trace shows a preview such as `[ACP Plan 1/3] ✓ Read | → Fix | ○ Check`. Each update replaces the previous plan, including an empty one. Identical snapshots are skipped. Plan text is not appended to the answer.
 - **Continue:** send a follow-up to the completed child. The plugin reuses the live session for up to five idle minutes, then requires [native resume](#continuing-after-idle-expiry-or-a-restart).
-- **Timeouts:** the bridge allows 60 seconds for startup and 30 minutes per turn. Hermes can stop a turn earlier. ACP tool events do not reset the native child inactivity clock. On the tested Hermes build, an inline child can reach the idle threshold after 450 seconds without native progress even while `list` shows ACP activity.
+- **Progress and timeouts:** Hermes reads real ACP message deltas and metadata-only chunks for activity such as tool updates, plans and thinking. No private reasoning, tool inputs or tool results go into these chunks. Hermes updates its own activity clock; the plugin sends no timer-based keepalives. A silent stream remains subject to Hermes' stream watchdog. If streaming is disabled or a legacy placeholder key is used, the callback still reports progress but cannot refresh the child clock. The bridge allows 60 seconds for startup and 30 minutes per turn; Hermes may stop a task earlier.
 - **Stop:** asks the active session to cancel via `session/cancel` and closes the process on interruption. It cannot roll back actions already taken.
 - **Not a sandbox:** local agents run as the same OS user, with their own access to disk and network. Hermes tool restrictions do not restrict them. Only delegate to trusted agents, in trusted workspaces. Use a separate OS sandbox where needed. No CLI fallback.
 
@@ -282,7 +286,7 @@ Override only what differs. For example, `command(args)` can read a different in
 
 ## Checks
 
-Tested with Hermes `bdec7102`, Advanced Delegation `1.3.0` and SDK `0.9.0`. The plugin registers a delegation backend, a response transport, hooks and middleware. Early steering detection relies on Hermes constructing the child transport on the same thread before `subagent_start`. The `transform_api_error_classification` hook marks only this plugin's `BridgeError` as terminal (no retry or fallback); it ignores unrelated exceptions. The bridge keeps the reported model and tool activity in the ACP session. The active child's attributes and the persisted subagent record used to verify ownership and workspace are version-sensitive. Rerun these checks after upgrading Hermes.
+Tested with Hermes `v1.0.4` and `bdec7102`, Advanced Delegation `1.3.0` and SDK `0.9.0`. The plugin registers a delegation backend, hidden process profiles, a response transport, hooks and middleware. The client can only consume a one-shot request bound to the authorized child. Early steering detection relies on Hermes constructing the child transport on the same thread before `subagent_start`. The `transform_api_error_classification` hook marks only this plugin's `BridgeError` as terminal (no retry or fallback); it ignores unrelated exceptions. The bridge keeps the reported model and tool activity in the ACP session. Rerun these checks after upgrading Hermes.
 
 From the repository root, using the Hermes interpreter:
 
@@ -294,7 +298,7 @@ python smoke.py                                      # Included backend, local A
 python smoke.py ~/.hermes/plugins/advanced-delegation # Optional model_map check, same peer
 ```
 
-These checks need no commercial inference. Validation can warn that the declared `acp_discover` tool was not registered when the probe has no dynamic `acp` client. The smoke checks verify actual registration under `acp` and absence under `model_map`. They also cover per-model effort discovery, model and effort pinning, permission policy, plan snapshots, session revisions, mixed routing, concurrent steering with identical remote session IDs, timeout without replay, Kiro queueing, Antigravity late output, rejection of non-v1 agents, refused options and failed prompts without replay. The smoke tests deliberately interrupt a turn, refuse a task and exit before and after submission. The corresponding error logs are expected.
+These checks need no commercial inference. Validation reports that the transport requires in-process registration. It can also warn that the declared `acp_discover` tool was not registered when the probe has no dynamic `acp` client. The smoke checks verify actual registration under `acp` and absence under `model_map`. They accelerate the child watchdog to compare a tool-only sequence of 40 reads against a silent peer, exercise streaming-disabled mode and run a legacy `model_map` option unchanged. They also cover per-model effort discovery, model and effort pinning, permission policy, plan snapshots, session revisions, mixed routing, concurrent steering with identical remote session IDs, timeout without replay, Kiro queueing, Antigravity late output, rejection of non-v1 agents, refused options and failed prompts without replay. The smoke tests deliberately interrupt a turn, refuse a task and exit before and after submission. The corresponding error logs are expected.
 
 ### Live smoke check
 

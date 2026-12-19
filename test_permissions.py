@@ -5,7 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from acp import start_tool_call, update_tool_call
+from acp import start_tool_call, update_agent_thought_text, update_tool_call
 from acp.schema import AgentPlanUpdate, PermissionOption, PlanEntry, ToolCallUpdate
 
 
@@ -105,6 +105,8 @@ async def check_activity(session):
     assert events[-1][1]["result"] == "src/main.py"
     await session.session_update("current", update_tool_call("a", raw_output="private output"))
     assert session.activity == (None, None) and len(events) == 5
+    await session.session_update("current", update_agent_thought_text("private reasoning"))
+    assert events[-1] == (("acp.thinking", None, None, None), {})
     for kind, args, expected in (
         ("execute", {"CommandLine": "sleep 4", "toolSummary": "private"}, "sleep …"),
         ("read", {"Path": "/private/config.txt"}, "config.txt"),

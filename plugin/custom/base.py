@@ -68,7 +68,7 @@ class Adapter:
         meters = {}
         for match in re.finditer(
             r"^[ \t]*(?:- )?(daily|weekly|monthly) limit (remaining|used): ([0-9]{1,3})%"
-            r"(?: \(resets (\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC\))?[ \t]*\r?$", text, re.I | re.M | re.ASCII
+            r"(?: \(resets (\d{4}-\d\d-\d\d) (\d\d:\d\d) UTC\))?[ \t]*\r?$", text, re.IGNORECASE | re.MULTILINE | re.ASCII
         ):
             period, counter = match[1].lower(), match[2].lower()
             if int(match[3]) > 100:

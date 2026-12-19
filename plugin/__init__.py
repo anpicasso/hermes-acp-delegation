@@ -11,7 +11,10 @@ import secrets
 import threading
 import time
 from concurrent.futures import wait
+from contextvars import ContextVar
 from functools import partial
+from queue import Empty, SimpleQueue
+from types import SimpleNamespace
 from weakref import WeakKeyDictionary, WeakValueDictionary, ref
 
 import acp
@@ -24,8 +27,10 @@ from agent.transports import register_transport
 from agent.transports.chat_completions import ChatCompletionsTransport
 from hermes_cli.config import load_config_readonly
 from hermes_cli.plugin_session import in_delegated_child
-from openai.types.chat import ChatCompletion
+from openai.types.chat import ChatCompletion, ChatCompletionChunk
 from persistence_assembly import open_persistence, profile_scope
+from providers import get_provider_profile, register_provider
+from providers.base import ProviderProfile
 
 from .session import ProcessExited, Session, split_selection
 
@@ -157,6 +162,55 @@ def completion(key, model, text, usage):
     )
 
 
+def provider_name(model):
+    return "acp-delegation-" + model.partition("/")[0]
+
+
+class ACPProfile(ProviderProfile):
+    # The provider registry outlives a bridge. Never store a session or a child on a profile.
+    pending: ContextVar[dict | None] = ContextVar("acp_delegation_turn", default=None)
+
+    def listed(self) -> bool:
+        # Delegation only. A saved login would otherwise unhide this transport.
+        return False
+
+    def create_client(self, **options):
+        def create(*, model, stream=False, acp_turn=None, **kwargs):
+            pending = self.pending.get()
+            start = pending.pop((self.name, model, acp_turn), None) if pending else None
+            if start is None:
+                raise BridgeError("No matching delegated ACP turn; do not retry")
+            return start(stream)
+
+        return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=lambda: None)
+
+
+def stream_chunks(child, key, model, events, future):
+    chunk = partial(ChatCompletionChunk, id="acp-" + key, created=int(time.time()), model=model,
+                    object="chat.completion.chunk")
+    future.add_done_callback(lambda _: events.put(None))
+    while True:
+        if child.is_interrupted:
+            raise BridgeError("ACP interrupted")
+        try:
+            item = events.get(timeout=0.05)
+        except Empty:
+            continue
+        if item is None:
+            break
+        event, text = item
+        if event == "acp.message":
+            yield chunk(choices=[{"index": 0, "delta": {"content": text}}])
+        else:
+            # Only event types cross the stream. Never turn ACP tools into Hermes tool calls.
+            yield chunk(choices=[], acp_event=event)
+    # Do not let the HTTP stream layer retry an ACP process exit as a dropped connection.
+    if future.cancelled() or future.exception() is not None:
+        raise BridgeError("ACP turn failed")
+    result = completion(key, model, *future.result())
+    yield chunk(choices=[{"index": 0, "delta": {}, "finish_reason": "stop"}], usage=result.usage)
+
+
 class Bridge(DelegationProvider):
     name = "acp"
     display_name = "ACP Delegation"
@@ -228,7 +282,7 @@ class Bridge(DelegationProvider):
             "model": model,
             "base_url": ENDPOINT,
             "api_mode": DelegatedResponse.api_mode,
-            "api_key": "unused-local-acp",
+            "provider": provider_name(model),
             "fallback_providers": [],
         }
 
@@ -388,7 +442,8 @@ class Bridge(DelegationProvider):
         if (
             not endpoint
             or api_mode != DelegatedResponse.api_mode
-            or provider != "custom"
+            or not self.valid_route(model)
+            or provider not in ("custom", provider_name(model))
             or platform != "subagent"
             or child is None
             or child.session_id != session_id
@@ -401,17 +456,55 @@ class Bridge(DelegationProvider):
             if not turn or bound_id != turn_id or turn[0] != task_id or task_id in self.active:
                 return BridgeError("No matching delegated ACP turn; do not retry")
             self.active[task_id] = (owner, None)
-        try:
-            future = self.submit(self.run(child, session_id, model, turn))
+        future = None
+        callback = getattr(child, "tool_progress_callback", None)
+
+        def start(stream):
+            nonlocal future
+            events = SimpleQueue() if stream else None
+
+            def progress(event, name, preview, *args, **kw):
+                if events is not None:
+                    events.put((event, preview if event == "acp.message" else None))
+                    if event == "acp.message":
+                        return  # Hermes already writes streamed text to the live transcript.
+                if callback and event not in ("acp.thinking", "acp.tool_update"):
+                    callback("subagent.text" if event == "acp.message" else event, name, preview, *args, **kw)
+
+            future = self.submit(self.run(child, session_id, model, turn, progress))
+            if events is not None:
+                return stream_chunks(child, session_id, model, events, future)
             while not future.done():
                 if child.is_interrupted:
-                    self.submit(self.cancel(session_id))
-                    break
+                    raise BridgeError("ACP interrupted")
                 wait([future], timeout=0.05)
+            return completion(session_id, model, *future.result())
+
+        try:
+            if provider == "custom":
+                # Legacy model_map and fixed routes with api_key resolve to Hermes' HTTP client.
+                return start(False)
+            profile = get_provider_profile(provider)
+            if not isinstance(profile, ACPProfile):
+                return BridgeError("ACP transport unavailable; no prompt sent")
+            nonce = secrets.token_hex(16)
+            pending = {(provider, model, nonce): start}
+            binding = profile.pending.set(pending)
+            try:
+                next_call({"model": model, "messages": [], "acp_turn": nonce})
+            finally:
+                pending.clear()
+                profile.pending.reset(binding)
+            if future is None or not future.done():
+                return BridgeError("Incomplete ACP stream; do not retry")
+            # Only a validated end_turn is authoritative, including a permission denial prefix.
             return completion(session_id, model, *future.result())
         except Exception as exc:  # noqa: BLE001 - never fall through to HTTP on an ACP failure
             if child.is_interrupted:
                 return BridgeError("ACP interrupted")
+            # Middleware wraps client exceptions; use the original ACP failure for diagnostics.
+            if future is not None and future.done() and not future.cancelled():
+                exc = future.exception() or exc
             if isinstance(exc, BridgeError):
                 return exc
             if isinstance(exc, (OSError, EOFError)):
@@ -430,6 +523,11 @@ class Bridge(DelegationProvider):
         finally:
             with self.lock:
                 self.active.pop(task_id, None)
+            if future is not None and not future.done():
+                try:
+                    self.submit(self.cancel(session_id))
+                except BridgeError:  # Unload already cancels all jobs.
+                    pass
 
     async def cancel(self, key):
         session = self.sessions.get(key)
@@ -448,7 +546,7 @@ class Bridge(DelegationProvider):
             self.closing[key] = asyncio.create_task(session.close())
             self.closing[key].add_done_callback(lambda _: self.closing.pop(key, None))
 
-    async def run(self, child, key, model, turn):
+    async def run(self, child, key, model, turn, progress=None):
         task_id, expected, cwd, text, first, owner, state, worktree = turn
         alias, _, selected = model.partition("/")
         if model != expected or not self.valid_route(model):
@@ -499,7 +597,7 @@ class Bridge(DelegationProvider):
             session.identity = identity
             session.checkpoint = saved
         session.running = asyncio.current_task()
-        session.progress = getattr(child, "tool_progress_callback", None)
+        session.progress = progress
         try:
             if child.is_interrupted:
                 raise BridgeError("ACP cancelled")
@@ -589,6 +687,18 @@ def register(ctx):
     if str((load_config_readonly().get("plugins") or {}).get("isolation", "")).strip().lower() == "host":
         raise RuntimeError("ACP Delegation requires plugins.isolation: in_process")
     bridge = Bridge()
+    for alias, spec in bridge.agents.items():
+        name = provider_name(alias)
+        existing = get_provider_profile(name)
+        if existing is not None and existing.base_url != ENDPOINT:
+            raise RuntimeError(f"Provider name already in use: {name}")
+        register_provider(
+            ACPProfile(
+                name=name, display_name=f"ACP Delegation ({alias})", hidden=True,
+                auth_type="external_process", process_command=spec["command"][0], base_url=ENDPOINT,
+                supports_streaming=True, supports_model_listing=False, strict_client=True,
+            )
+        )
     ctx.on_unload(bridge.shutdown)
     ctx.register_delegation_provider(bridge)
     ctx.register_hook("subagent_start", bridge.on_start)

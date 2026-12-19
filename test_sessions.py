@@ -20,18 +20,21 @@ class Peer:
     def on_connect(self, conn):
         self.conn = conn
 
+    def simulate_startup_failure(self):
+        attempts = Path(self.mode)
+        with attempts.open("a") as f:
+            f.write("x")
+        print("discard-me" + "!" * 200000, file=sys.stderr)
+        print("password=peer-secret", file=sys.stderr)
+        print("Authorization: Bearer " "peer-secret\nImportError: missing module", file=sys.stderr, flush=True)
+        if self.mode != "recover" or attempts.stat().st_size == 1:
+            os._exit(1 if self.mode == "fatal" else 75)
+
     async def initialize(self, **kw):
         caps = schema.SessionCapabilities(resume={}, close={})
         self.mode = sys.argv[2] if len(sys.argv) > 2 else ""
         if self.mode in ("fatal", "temporary", "recover"):
-            attempts = Path(self.mode)
-            with attempts.open("a") as f:
-                f.write("x")
-            print("discard-me" + "!" * 200000, file=sys.stderr)
-            print("password=peer-secret", file=sys.stderr)
-            print("Authorization: Bearer peer-secret\nImportError: missing module", file=sys.stderr, flush=True)
-            if self.mode != "recover" or attempts.stat().st_size == 1:
-                os._exit(1 if self.mode == "fatal" else 75)
+            await asyncio.to_thread(self.simulate_startup_failure)
         self.correction = asyncio.Future()
         info = meta = agent_meta = None
         if self.mode == "extension":
@@ -163,6 +166,23 @@ class Peer:
             self.cancelled = asyncio.Event()
             await asyncio.wait_for(self.cancelled.wait(), 6)
             return schema.PromptResponse(stop_reason="cancelled")
+        elif text == "Read progress fixtures":
+            self.cancelled = asyncio.Event()
+            total = 0
+            for i in range(40):
+                if self.cancelled.is_set():
+                    return schema.PromptResponse(stop_reason="cancelled")
+                path = Path(f"fixture-{i}.txt")
+                path.write_text(str(i))
+                await self.conn.session_update(
+                    session_id=session_id, update=acp.start_read_tool_call(str(i), "Reading", str(path))
+                )
+                total += int(path.read_text())
+                await asyncio.sleep(0.1)
+                await self.conn.session_update(
+                    session_id=session_id, update=acp.update_tool_call(str(i), status="completed")
+                )
+            self.value = str(total)
         elif text == "crash":
             print("peer-only diagnostic", file=sys.stderr, flush=True)
             os._exit(75)
@@ -372,7 +392,7 @@ async def check_discovery(command, home):
     send = AsyncMock(return_value={"pools": [{"poolId": "plan", "label": "private", "meters": [
         {"meterId": "balance", "remaining": 0, "used": True, "unit": "private@example.com"},
     ]}]})
-    session.proc = SimpleNamespace(wait=asyncio.Event().wait)
+    session.proc = cast(asyncio.subprocess.Process, SimpleNamespace(wait=asyncio.Event().wait))
     session.conn = SimpleNamespace(_conn=SimpleNamespace(send_request=send))
     assert await session.adapter.quota(session, True) == {"pools": [
         {"poolId": "plan", "meters": [{"meterId": "balance", "remaining": 0}]}
@@ -397,7 +417,13 @@ async def check(home):
     from agent.subagent_lifecycle import bind_subagent_parent
     from hermes_cli.plugins_state import PluginState
 
-    from plugin import Bridge, BridgeError, claim_session, classify_error, split_selection
+    from plugin import (
+        Bridge,
+        BridgeError,
+        claim_session,
+        classify_error,
+        split_selection,
+    )
 
     assert classify_error(ConnectionError()) is None
     assert classify_error(BridgeError()) == {
